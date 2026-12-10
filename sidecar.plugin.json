@@ -1,0 +1,48 @@
+{
+  "id": "plugin.ai",
+  "name": "Sidecar AI",
+  "description": "Personal AI assistant workspace with multi-thread conversations, OpenRouter model selection, and one-click legacy thread import.",
+  "version": "1.0.0",
+  "sidecarCompat": "^1.1.0",
+  "defaultState": "disabled",
+  "permissions": ["read", "write_personal", "manage_settings"],
+  "storage": { "schema": true, "kv": true },
+  "extensionPoints": {
+    "nav": ["ai-nav"],
+    "dashboardWidgets": ["ai-summary"],
+    "aiContextProviders": ["ai-threads-context"]
+  },
+  "pages": [
+    {
+      "id": "ai-home",
+      "path": "",
+      "label": "Sidecar AI",
+      "description": "AI conversations and assistant workspace."
+    }
+  ],
+  "apiRoutes": [
+    { "id": "list-threads", "method": "GET", "path": "threads", "requiresPermission": "read" },
+    { "id": "create-thread", "method": "POST", "path": "threads", "requiresPermission": "write_personal" },
+    { "id": "get-thread", "method": "GET", "path": "threads/:id", "requiresPermission": "read" },
+    { "id": "delete-thread", "method": "DELETE", "path": "threads/:id", "requiresPermission": "write_personal" },
+    { "id": "post-message", "method": "POST", "path": "threads/:id/messages", "requiresPermission": "write_personal" },
+    { "id": "import-legacy", "method": "POST", "path": "import-legacy", "requiresPermission": "write_personal" },
+    { "id": "get-config", "method": "GET", "path": "config", "requiresPermission": "manage_settings" },
+    { "id": "put-config", "method": "PUT", "path": "config", "requiresPermission": "manage_settings" }
+  ],
+  "extensions": {
+    "nav": [
+      { "id": "ai-nav", "label": "Sidecar AI", "href": "/p/plugin.ai" }
+    ],
+    "dashboardWidgets": [
+      {
+        "id": "ai-summary",
+        "label": "Sidecar AI",
+        "description": "Recent AI conversations at a glance.",
+        "placement": "main",
+        "span": 1,
+        "requiresPermission": "read"
+      }
+    ]
+  }
+}
