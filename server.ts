@@ -10,19 +10,18 @@
  *    The host sets `search_path` to `plg_ai_<hash>` inside a transaction that holds the plugin's lifecycle row, so every
  *    statement here uses UNQUALIFIED table names (`ai_threads`, never `public.ai_threads`), one statement per call.
  *  - `ctx.actor` (`{ userId, securityLevel, displayName }`, established by the host — NEVER by request input).
- *  - `ctx.params` / `ctx.query` / `ctx.body` / `ctx.method` / `ctx.path`.
+ *  - `ctx.params` / `ctx.query` / `ctx.body` / `ctx.method` / `ctx.path` / `ctx.signal`.
+ *  - `ctx.secrets` — this plugin's own server-only secret store (`get`/`has`/`set`/`delete`): the OpenRouter API key is
+ *    owned entirely by this plugin (`openrouter_api_key`). No other storage or settings bridge is consulted.
  *  - `ctx.host` — the read-only host bridges used below:
- *      - `host.ai.complete({ messages, model })` — server-side OpenRouter completion with the key configured in Sidecar
- *        (the browser never sees the key); resolves `{ ok: true, content, model }` or `{ ok: false, error }`.
  *      - `host.legacy.readAi()` — the host's legacy AI module export, already scoped to `actor.userId`.
- *      - `host.settings.getIntegration('ai')` / `saveIntegration('ai', { apiKey })` — administrator-only bridge.
  *
  * PRIVACY MODEL: every thread and every message read/write below is filtered by `ctx.actor.userId`. A thread that
  * belongs to another user is indistinguishable from a missing one (`404 not_found`), and a message can only be written
  * into a thread the actor owns.
  *
  * Failures always answer a fixed `{ error: '<code>' }`: no SQL text, no driver message, no row dump, no secret, and the
- * OpenRouter key never leaves the server.
+ * OpenRouter key never leaves the server (it is only ever placed in the outbound `authorization` header).
  */
 import { z } from 'zod';
 
@@ -46,23 +45,20 @@ type Actor = { userId?: string; id?: string; displayName?: string; securityLevel
 
 type ChatRole = 'system' | 'user' | 'assistant';
 
-type CompletionResult = { ok?: boolean; content?: unknown; model?: unknown; error?: unknown };
-
 type PluginHost = {
     /** The host's legacy AI module, scoped to the signed-in user by the host itself. */
     legacy?: { readAi?: () => Promise<unknown> };
-    /** Server-side completion helper: the OpenRouter key stays in the Sidecar process. */
-    ai?: {
-        complete?: (input: {
-            messages: ReadonlyArray<{ role: ChatRole; content: string }>;
-            model?: string;
-        }) => Promise<unknown>;
-    };
-    /** Administrator-only integration settings bridge ("Sidecar AI" OpenRouter key). */
-    settings?: {
-        getIntegration?: (kind: 'ai') => Promise<unknown>;
-        saveIntegration?: (kind: 'ai', patch: Record<string, unknown>) => Promise<unknown>;
-    };
+};
+
+/**
+ * `ctx.secrets` — this plugin's own secret scope. `get`/`has` need `read`; `set`/`delete` are administrator-only
+ * (`manage_settings`), checked by the host. Values are never returned to a browser by this file.
+ */
+type PluginSecrets = {
+    get?: (key: string) => Promise<unknown>;
+    has?: (key: string) => Promise<unknown>;
+    set?: (key: string, value: string) => Promise<unknown>;
+    delete?: (key: string) => Promise<unknown>;
 };
 
 type RouteContext = {
@@ -74,6 +70,8 @@ type RouteContext = {
     readonly body?: unknown;
     readonly actor?: Actor;
     readonly db?: SqlDatabase;
+    readonly secrets?: PluginSecrets;
+    readonly signal?: AbortSignal;
     readonly host?: PluginHost;
 };
 
@@ -124,6 +122,14 @@ const IMPORT_BATCH = 100;
 /** An OpenRouter model id such as `openai/gpt-4o-mini`; also allows a custom `vendor/model[:tag]` id. */
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 
+/** The one secret this plugin owns: `ctx.secrets` key holding the OpenRouter API key (never read from host settings). */
+const API_KEY_SECRET = 'openrouter_api_key';
+/** A key is 16..256 printable ASCII characters with no whitespace (`sk-or-v1-…` matches comfortably). */
+const API_KEY = /^[!-~]{16,256}$/;
+
+const OPENROUTER_CHAT_URL = 'https://openrouter.ai/api/v1/chat/completions';
+const NOT_CONFIGURED_MESSAGE = 'Configure an OpenRouter API key in Sidecar AI settings first.';
+
 const ROLES = ['system', 'user', 'assistant'] as const;
 type StoredRole = (typeof ROLES)[number];
 const asRole = (value: unknown): StoredRole | null =>
@@ -169,7 +175,11 @@ const createThreadSchema = z.object({
 
 const messageSchema = z.object({ content: z.string().trim().min(1).max(MAX_PROMPT) }).strict();
 
-const configSchema = z.object({ apiKey: z.string().trim().min(1).max(512) }).strict();
+/** `PUT config` accepts a new key, or `apiKey: '' | null` / `clearApiKey: true` to remove the stored one. */
+const configSchema = z.object({
+    apiKey: z.string().max(512).nullish(),
+    clearApiKey: z.boolean().optional(),
+}).strict();
 
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                    */
@@ -215,6 +225,40 @@ const chunk = <T>(items: readonly T[], size: number): T[][] => {
     const out: T[][] = [];
     for (let index = 0; index < items.length; index += size) out.push(items.slice(index, index + size));
     return out;
+};
+
+/**
+ * One OpenRouter chat completion, called directly with this plugin's own key (`ctx.secrets`).
+ *
+ * The key is only ever placed in the outbound `authorization` header: it is not logged, not returned and not included in
+ * any error. Upstream failures collapse to fixed codes so no provider text reaches the browser.
+ */
+const completeChat = async (
+    apiKey: string,
+    model: string,
+    messages: ReadonlyArray<{ role: ChatRole; content: string }>,
+    signal?: AbortSignal,
+): Promise<{ ok: true; content: string } | { ok: false; error: string }> => {
+    let response: Response;
+    try {
+        response = await fetch(OPENROUTER_CHAT_URL, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
+            body: JSON.stringify({ model, messages }),
+            signal,
+        });
+    } catch {
+        return { ok: false, error: 'ai_upstream_error' };
+    }
+    if (!response.ok) return { ok: false, error: 'ai_upstream_error' };
+
+    const data: unknown = await response.json().catch(() => null);
+    const choices = isRecord(data) && Array.isArray(data.choices) ? data.choices : [];
+    const first = choices.length > 0 && isRecord(choices[0]) ? choices[0] : null;
+    const message = first && isRecord(first.message) ? first.message : null;
+    const content = message && typeof message.content === 'string' ? message.content : null;
+    if (content === null) return { ok: false, error: 'ai_empty_response' };
+    return { ok: true, content };
 };
 
 /* -------------------------------------------------------------------------- */
@@ -329,11 +373,12 @@ const deleteThread = async (raw: unknown) => {
  * 1. verify the actor owns the thread (else `404`, exactly like a missing one);
  * 2. store the user's message;
  * 3. load the recent transcript (bounded to `MAX_HISTORY` turns);
- * 4. call `ctx.host.ai.complete({ messages, model: thread.model })` — the key never reaches the browser;
+ * 4. read this plugin's own `openrouter_api_key` from `ctx.secrets` and call OpenRouter directly — the key never reaches
+ *    the browser and is never read from, or written to, any host settings bridge;
  * 5. store the assistant reply and bump `updated_at` (the first prompt also names an unnamed thread).
  *
- * If the model is not configured (`ai_not_configured`) or the upstream call fails, the stored user message is returned
- * in the error body so the UI can keep it visible without inventing a reply.
+ * If no key is stored (`ai_not_configured`) or the upstream call fails, the stored user message is returned in the error
+ * body so the UI can keep it visible without inventing a reply.
  */
 const postMessage = async (raw: unknown) => {
     const ctx = asContext(raw);
@@ -386,9 +431,6 @@ const postMessage = async (raw: unknown) => {
         );
         const history = recent.slice().reverse();
 
-        const complete = ctx.host?.ai?.complete;
-        if (typeof complete !== 'function') return { status: 503, body: { error: 'ai_unavailable', userMessage } };
-
         const messages: Array<{ role: ChatRole; content: string }> = [{ role: 'system', content: SYSTEM_PROMPT }];
         for (const row of history) {
             const role = asRole(row.role);
@@ -396,19 +438,32 @@ const postMessage = async (raw: unknown) => {
             if (role && body.trim().length > 0) messages.push({ role, content: body });
         }
 
-        let completion: unknown;
+        // The key is this plugin's own secret: no host settings bridge is consulted anywhere in this file.
+        const secrets = ctx.secrets;
+        if (!secrets || typeof secrets.get !== 'function') return { status: 503, body: { error: 'unavailable', userMessage } };
+
+        let apiKey: string | null;
         try {
-            completion = await complete({ messages, model: typeof thread.model === 'string' ? thread.model : DEFAULT_MODEL });
+            const stored = await secrets.get(API_KEY_SECRET);
+            apiKey = typeof stored === 'string' && stored.trim().length > 0 ? stored.trim() : null;
         } catch {
-            return { status: 503, body: { error: 'ai_unavailable', userMessage } };
+            return { status: 503, body: { error: 'unavailable', userMessage } };
+        }
+        if (!apiKey) {
+            // The user's turn stays stored: the UI keeps it visible and asks for a key instead of inventing a reply.
+            return {
+                status: 503,
+                body: { error: 'ai_not_configured', message: NOT_CONFIGURED_MESSAGE, userMessage },
+            };
         }
 
-        if (!isRecord(completion) || completion.ok !== true) {
-            const code = isRecord(completion) && completion.error === 'ai_not_configured'
-                ? 'ai_not_configured'
-                : 'ai_unavailable';
-            return { status: 503, body: { error: code, userMessage } };
-        }
+        const completion = await completeChat(
+            apiKey,
+            typeof thread.model === 'string' ? thread.model : DEFAULT_MODEL,
+            messages,
+            ctx.signal,
+        );
+        if (!completion.ok) return { status: 503, body: { error: completion.error, userMessage } };
 
         const reply = text(completion.content, MAX_REPLY).trim();
         if (reply.length === 0) return { status: 503, body: { error: 'ai_empty_response', userMessage } };
@@ -580,43 +635,69 @@ const importLegacy = async (raw: unknown) => {
 };
 
 /* -------------------------------------------------------------------------- */
-/* config — the administrator-only OpenRouter key bridge                      */
+/* config — this plugin's own OpenRouter key, in `ctx.secrets`                */
 /* -------------------------------------------------------------------------- */
 
-/** `PluginHostAccessError('forbidden')` becomes 403; anything else stays a fixed 503. The secret is never returned. */
-const settingsFailure = (error: unknown) => {
-    const code = isRecord(error) && error.code === 'forbidden' ? 'forbidden' : 'unavailable';
-    return fail(code === 'forbidden' ? 403 : 503, code);
+/**
+ * `ctx.secrets` failures: a missing `manage_settings` grant is `forbidden` (403), a malformed key or value is
+ * `invalid_request` (400), anything else a fixed 503. A lifecycle refusal (`ModuleTxBlockedError`) is rethrown so the
+ * host answers exactly like its own gate instead of a generic 503. The secret is never part of any of these answers.
+ */
+const secretsFailure = (error: unknown) => {
+    if (error instanceof Error && error.name === 'ModuleTxBlockedError') throw error;
+    const code = isRecord(error) && typeof error.code === 'string' ? error.code : '';
+    if (code === 'forbidden') return fail(403, 'forbidden');
+    if (code === 'invalid_key' || code === 'invalid_value' || code === 'limit_exceeded') return fail(400, 'invalid_request');
+    return fail(503, 'unavailable');
 };
 
-/** GET config — `{ hasApiKey }` only: the stored key is never sent back to a browser. */
+/** GET config — `{ hasApiKey }` only: the stored key itself is never sent back to a browser. */
 const getConfig = async (raw: unknown) => {
     const ctx = asContext(raw);
-    const settings = ctx.host?.settings;
-    if (!settings || typeof settings.getIntegration !== 'function') return fail(503, 'unavailable');
+    const secrets = ctx.secrets;
+    if (!secrets || typeof secrets.has !== 'function') return fail(503, 'unavailable');
 
     try {
-        const integration = await settings.getIntegration('ai');
-        return ok({ hasApiKey: isRecord(integration) && integration.hasApiKey === true });
+        const hasApiKey = (await secrets.has(API_KEY_SECRET)) === true;
+        return ok({ hasApiKey });
     } catch (error) {
-        return settingsFailure(error);
+        return secretsFailure(error);
     }
 };
 
-/** PUT config — save a new OpenRouter key through the host's administrator bridge. */
+/**
+ * PUT config — save or clear this plugin's OWN OpenRouter key in `ctx.secrets` (`openrouter_api_key`).
+ *
+ * `apiKey: '' | null` or `clearApiKey: true` deletes the stored secret; a valid 16..256 printable-character key
+ * (`/^[!-~]{16,256}$/`, so no whitespace) replaces it. The answer is only ever `{ hasApiKey }`.
+ */
 const putConfig = async (raw: unknown) => {
     const ctx = asContext(raw);
-    const settings = ctx.host?.settings;
-    if (!settings || typeof settings.saveIntegration !== 'function') return fail(503, 'unavailable');
+    const secrets = ctx.secrets;
+    if (!secrets || typeof secrets.has !== 'function') return fail(503, 'unavailable');
 
     const parsed = configSchema.safeParse(ctx.body);
     if (!parsed.success) return fail(400, 'invalid_request');
 
+    // Neither a key nor an explicit clear: nothing to save and nothing to remove.
+    if (parsed.data.apiKey === undefined && parsed.data.clearApiKey !== true) return fail(400, 'invalid_request');
+
+    const submitted = typeof parsed.data.apiKey === 'string' ? parsed.data.apiKey.trim() : parsed.data.apiKey;
+    // `''` and `null` both mean "remove the stored key", exactly like `clearApiKey: true`.
+    const clear = parsed.data.clearApiKey === true || submitted === null || submitted === '';
+    if (!clear && !API_KEY.test(submitted as string)) return fail(400, 'invalid_request');
+
     try {
-        await settings.saveIntegration('ai', { apiKey: parsed.data.apiKey });
-        return ok({ ok: true, hasApiKey: true });
+        if (clear) {
+            if (typeof secrets.delete !== 'function') return fail(503, 'unavailable');
+            await secrets.delete(API_KEY_SECRET);
+        } else {
+            if (typeof secrets.set !== 'function') return fail(503, 'unavailable');
+            await secrets.set(API_KEY_SECRET, submitted as string);
+        }
+        return ok({ hasApiKey: (await secrets.has(API_KEY_SECRET)) === true });
     } catch (error) {
-        return settingsFailure(error);
+        return secretsFailure(error);
     }
 };
 

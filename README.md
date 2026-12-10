@@ -5,8 +5,9 @@ bundles both halves itself.
 
 It turns your workspace into a personal AI assistant: **multi-thread conversations**, a **model picker** for OpenRouter
 models, a full transcript with user/assistant bubbles, and a one-click **import** of the conversations stored by the old
-built-in AI module. Completions run server-side through the host bridge, so the OpenRouter API key never reaches the
-browser.
+built-in AI module. Since `v1.1.0` the plugin is **self-contained**: it stores its own OpenRouter API key in `ctx.secrets`
+and calls `https://openrouter.ai/api/v1/chat/completions` itself — no dependency on the host's settings bridge. The key is read
+server-side only and never reaches the browser.
 
 | File | Purpose |
 | --- | --- |
@@ -25,8 +26,9 @@ browser.
 4. Enable it in the plugin's lifecycle card. The tables are created by `0001_init.sql` the first time the plugin's database
    is opened.
 5. Open **Sidecar AI** in the navigation, or go straight to `/p/plugin.ai`.
-6. Open **AI settings** on the page and save an OpenRouter API key (`https://openrouter.ai/keys`). The same key powers the
-   built-in AI module, so it may already be configured.
+6. Open **AI settings** on the page and save an OpenRouter API key (`https://openrouter.ai/keys`). The key is stored by
+   this plugin alone, in its own server-only `ctx.secrets` entry (`openrouter_api_key`) — it is independent of the key
+   used by the built-in AI module and never shared with it.
 
 ## Conversations
 
@@ -36,7 +38,10 @@ browser.
   (last 40 turns, bounded) is sent to the model, and the assistant reply is stored next to it.
 - The first message of an unnamed conversation names it from the prompt.
 - **Delete** removes the conversation; its messages cascade with it. The confirmation is inline, never a browser dialog.
-- If no key is configured the page says so and keeps your stored message visible instead of inventing a reply.
+- If no key is configured (`ai_not_configured`) the page says so and keeps your stored message visible instead of
+  inventing a reply.
+- Completions are sent straight from this plugin's server half with the key from `ctx.secrets` — the browser never sees
+  the key, and no host settings bridge is involved.
 
 ## Permissions and privacy
 
@@ -49,8 +54,10 @@ real gates are:
   cookie, never from request input;
 - a thread owned by somebody else answers exactly like a missing one — `404 not_found`, never `403`;
 - messages are only ever written into a thread the actor owns (`WHERE EXISTS` guard and a `user_id` join on import);
-- the OpenRouter key stays in the Sidecar process: `GET config` returns only `{ hasApiKey }`, and `PUT config` writes
-  through the host's administrator bridge. The key is never echoed, logged or sent to the page.
+- the OpenRouter key is OWNED by this plugin: it lives in the plugin's own `ctx.secrets` scope (key
+  `openrouter_api_key`), which the host keeps server-only. `GET config` returns only `{ hasApiKey }`; `PUT config` saves
+  (`secrets.set`) or clears (`secrets.delete`). The key is never echoed, logged or sent to the page, and it is never read
+  from the host's settings bridge.
 
 ## HTTP API — `/api/p/plugin.ai/...`
 
@@ -63,11 +70,13 @@ real gates are:
 | `threads/:id/messages` | POST | `write_personal` | `{ content }` → `201 { userMessage, assistantMessage, thread }`. On a model failure: `{ error, userMessage }`. |
 | `import-legacy` | POST | `write_personal` | One-time copy of the host's legacy AI conversations → `{ importedThreads, importedMessages }`. |
 | `config` | GET | `manage_settings` | `{ hasApiKey }` — never the key itself. |
-| `config` | PUT | `manage_settings` | `{ apiKey }` → `{ ok: true, hasApiKey: true }`. |
+| `config` | PUT | `manage_settings` | `{ apiKey }` (16–256 printable characters, no whitespace) → `{ hasApiKey }`; `{ apiKey: '' \| null }` or `{ clearApiKey: true }` deletes the stored key. |
 
 Failures answer a fixed `{ error: '<code>' }` (`invalid_request`, `not_found`, `unavailable`, `forbidden`,
 `unauthenticated`, `legacy_unavailable`, `ai_not_configured`, `ai_upstream_error`, `ai_empty_response`, `ai_unavailable`)
-— never driver text, SQL, row dumps or secrets.
+— never driver text, SQL, row dumps or secrets. `POST threads/:id/messages` answers
+`503 { error: 'ai_not_configured', message }` (with the stored `userMessage`) when no key is configured — nothing is sent
+upstream in that case.
 
 ## Importing legacy conversations
 
