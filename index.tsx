@@ -166,6 +166,8 @@ const shortWhen = (value: string): string => {
 type IconProps = { className?: string };
 
 const icon = (className = 'h-4 w-4') => ({
+    width: 16,
+    height: 16,
     viewBox: '0 0 24 24',
     fill: 'none' as const,
     stroke: 'currentColor',
@@ -546,55 +548,39 @@ export const AiHomePage = ({ subpath, apiBase = DEFAULT_API_BASE }: PageProps) =
     const configuredModel = modelChoice === CUSTOM_MODEL ? customModel.trim() : modelChoice;
 
     return (
-        <section
-            className="app-panel flex flex-col gap-4 p-4 sm:p-5"
-            data-plugin-extension="ai-home"
-            data-ai-subpath={subpathLabel}
-        >
-            <header className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                <div className="flex flex-col gap-1">
-                    <p className="app-eyebrow flex items-center gap-1.5">
-                        <SparklesIcon className="h-3.5 w-3.5" />
-                        Sidecar AI
-                    </p>
-                    <h2 className="app-title">Assistant workspace</h2>
-                    <p className="app-subtitle">
-                        Multi-thread conversations with the model you choose. Private to you, stored in this plugin’s own
-                        schema, and answered server-side — your OpenRouter key is never exposed to the browser.
-                    </p>
-                </div>
-                <div className="flex shrink-0 flex-wrap items-center gap-2">
-                    <button
-                        type="button"
-                        onClick={() => { void importLegacy(); }}
-                        disabled={pending === 'import'}
-                        data-ai-import
-                        className="app-secondary-button text-xs"
-                        title="Copy your legacy AI conversations into this plugin (safe to run more than once)"
-                    >
-                        <DownloadIcon className="h-3.5 w-3.5" />
-                        {pending === 'import' ? 'Importing…' : 'Import legacy conversations'}
-                    </button>
-                    <button
-                        type="button"
-                        onClick={toggleConfig}
-                        aria-expanded={configOpen}
-                        aria-controls="ai-config-panel"
-                        data-ai-config-toggle
-                        className="app-secondary-button text-xs"
-                        title="OpenRouter key configuration (administrators)"
-                    >
-                        <KeyIcon className="h-3.5 w-3.5" />
-                        AI settings
-                    </button>
-                </div>
-            </header>
+        <div className="space-y-4" data-plugin-extension="ai-home" data-ai-subpath={subpathLabel}>
+            {/* ------------------------------ action row ------------------------------ */}
+            <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                    type="button"
+                    onClick={() => { void importLegacy(); }}
+                    disabled={pending === 'import'}
+                    data-ai-import
+                    className="app-secondary-button shrink-0"
+                    title="Copy your legacy AI conversations into this plugin (safe to run more than once)"
+                >
+                    <DownloadIcon className="h-3.5 w-3.5" />
+                    {pending === 'import' ? 'Importing…' : 'Import legacy'}
+                </button>
+                <button
+                    type="button"
+                    onClick={toggleConfig}
+                    aria-expanded={configOpen}
+                    aria-controls="ai-config-panel"
+                    data-ai-config-toggle
+                    className="app-secondary-button shrink-0"
+                    title="OpenRouter key configuration (administrators)"
+                >
+                    <KeyIcon className="h-3.5 w-3.5" />
+                    AI settings
+                </button>
+            </div>
 
             {error && (
                 <p
                     role="alert"
                     data-ai-error
-                    className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-2 text-xs leading-5 text-red-700 dark:text-red-300"
+                    className="rounded-lg border border-red-900/60 bg-red-950/40 px-3 py-2 text-sm leading-5 text-red-300"
                 >
                     {error}
                 </p>
@@ -602,17 +588,23 @@ export const AiHomePage = ({ subpath, apiBase = DEFAULT_API_BASE }: PageProps) =
             {notice && !error && (
                 <p
                     data-ai-notice
-                    className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-2 text-xs leading-5 text-emerald-700 dark:text-emerald-300"
+                    className="rounded-lg border border-emerald-900 bg-emerald-950/60 px-3 py-2 text-sm leading-5 text-emerald-300"
                 >
                     {notice}
                 </p>
             )}
 
-            <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
-                {/* ----------------------------- sidebar ----------------------------- */}
-                <aside className="flex min-w-0 flex-col gap-3" data-ai-sidebar>
-                    <div className="app-panel-muted flex flex-col gap-2 p-3">
-                        <p className="app-section-label">New conversation</p>
+            {/* -------------------------- conversation workspace ------------------------- */}
+            <div className="app-panel overflow-hidden bg-[#09090b] grid lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
+                {/* ------------------------------ threads pane ------------------------------ */}
+                <aside className="flex min-w-0 flex-col border-r border-zinc-800" data-ai-sidebar>
+                    <div className="space-y-2 border-b border-zinc-800 p-3">
+                        <div className="flex items-center justify-between gap-2">
+                            <p className="app-section-label">Conversations</p>
+                            <span className="text-[11px] tabular-nums text-zinc-500" data-ai-thread-count>
+                                {listState === 'ready' ? threads.length : ''}
+                            </span>
+                        </div>
                         <label htmlFor="ai-model" className="sr-only">Model</label>
                         <select
                             id="ai-model"
@@ -642,7 +634,7 @@ export const AiHomePage = ({ subpath, apiBase = DEFAULT_API_BASE }: PageProps) =
                                     className="app-control h-9 w-full px-2 font-mono text-xs"
                                 />
                                 {customModel.trim().length > 0 && !customModelValid && (
-                                    <p className="text-[11px] leading-4 text-red-600 dark:text-red-400">
+                                    <p className="text-[11px] leading-4 text-red-400">
                                         Use an OpenRouter id such as <code className="font-mono">vendor/model</code>.
                                     </p>
                                 )}
@@ -654,30 +646,25 @@ export const AiHomePage = ({ subpath, apiBase = DEFAULT_API_BASE }: PageProps) =
                             disabled={pending === 'create' || (modelChoice === CUSTOM_MODEL && !customModelValid)}
                             data-ai-new-thread
                             data-ai-new-model={configuredModel}
-                            className="app-primary-button text-xs"
+                            className="app-primary-button app-touch-target w-full"
                         >
                             <PlusIcon className="h-3.5 w-3.5" />
-                            {pending === 'create' ? 'Creating…' : 'New thread'}
+                            {pending === 'create' ? 'Creating…' : 'New'}
                         </button>
                     </div>
 
-                    <div className="flex min-w-0 flex-col gap-1.5">
-                        <div className="flex items-center justify-between px-1">
-                            <p className="app-section-label">Conversations</p>
-                            <span className="text-[11px] text-zinc-500" data-ai-thread-count>
-                                {listState === 'ready' ? threads.length : ''}
-                            </span>
-                        </div>
-
+                    <div className="min-h-0 flex-1 overflow-y-auto p-2">
                         {listState === 'loading' && threads.length === 0 ? (
-                            <p className="px-1 text-xs leading-5 text-zinc-500" data-ai-threads-loading>Loading conversations…</p>
+                            <p className="px-2 py-6 text-center text-xs leading-5 text-zinc-500" data-ai-threads-loading>
+                                Loading conversations…
+                            </p>
                         ) : threads.length === 0 ? (
-                            <p className="app-panel-muted px-2.5 py-3 text-xs leading-5 text-zinc-500" data-ai-threads-empty>
+                            <p className="px-2.5 py-4 text-xs leading-5 text-zinc-500" data-ai-threads-empty>
                                 No conversations yet. Pick a model above and start the first thread — or import your legacy
                                 conversations.
                             </p>
                         ) : (
-                            <ul className="flex max-h-[26rem] flex-col gap-1 overflow-y-auto pr-0.5" data-ai-thread-list>
+                            <ul className="flex flex-col gap-0.5" data-ai-thread-list>
                                 {threads.map(thread => {
                                     const active = thread.id === selectedId;
                                     return (
@@ -685,10 +672,8 @@ export const AiHomePage = ({ subpath, apiBase = DEFAULT_API_BASE }: PageProps) =
                                             key={thread.id}
                                             data-ai-thread-id={thread.id}
                                             data-ai-thread-active={active ? 'true' : 'false'}
-                                            className={`group flex items-start gap-1 rounded-lg border px-2 py-1.5 transition ${
-                                                active
-                                                    ? 'border-blue-500/40 bg-blue-500/10'
-                                                    : 'border-transparent hover:bg-zinc-100 dark:hover:bg-zinc-800/60'
+                                            className={`group flex items-start gap-1 rounded-lg px-2.5 py-2 transition-colors ${
+                                                active ? 'bg-zinc-800 text-white' : 'hover:bg-zinc-900'
                                             }`}
                                         >
                                             <button
@@ -697,10 +682,10 @@ export const AiHomePage = ({ subpath, apiBase = DEFAULT_API_BASE }: PageProps) =
                                                 aria-current={active ? 'true' : undefined}
                                                 className="min-w-0 flex-1 text-left"
                                             >
-                                                <span className="block truncate text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                                                <span className={`block truncate text-xs font-medium ${active ? 'text-white' : 'text-zinc-200'}`}>
                                                     {thread.title}
                                                 </span>
-                                                <span className="mt-0.5 block truncate text-[11px] text-zinc-500">
+                                                <span className={`mt-0.5 block truncate text-[11px] ${active ? 'text-zinc-400' : 'text-zinc-500'}`}>
                                                     {modelLabel(thread.model)}{thread.updated_at ? ` · ${shortWhen(thread.updated_at)}` : ''}
                                                 </span>
                                             </button>
@@ -712,7 +697,7 @@ export const AiHomePage = ({ subpath, apiBase = DEFAULT_API_BASE }: PageProps) =
                                                 }}
                                                 aria-label={`Delete conversation ${thread.title}`}
                                                 data-ai-thread-delete={thread.id}
-                                                className="mt-0.5 shrink-0 rounded-md p-1 text-zinc-400 transition hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
+                                                className="mt-0.5 shrink-0 rounded-md p-1 text-zinc-500 transition hover:bg-zinc-900 hover:text-white"
                                             >
                                                 <TrashIcon className="h-3.5 w-3.5" />
                                             </button>
@@ -724,16 +709,16 @@ export const AiHomePage = ({ subpath, apiBase = DEFAULT_API_BASE }: PageProps) =
                     </div>
                 </aside>
 
-                {/* ----------------------------- transcript ----------------------------- */}
-                <section className="app-panel-muted flex min-h-[30rem] min-w-0 flex-col" data-ai-chat>
+                {/* ---------------------------- conversation pane --------------------------- */}
+                <section className="flex min-h-[30rem] min-w-0 flex-col" data-ai-chat>
                     {activeThread ? (
-                        <header className="flex flex-col gap-2 border-b border-zinc-200 p-3 dark:border-zinc-800 sm:flex-row sm:items-start sm:justify-between">
+                        <header className="flex flex-col gap-2 border-b border-zinc-800 px-4 py-3 sm:flex-row sm:items-start sm:justify-between">
                             <div className="min-w-0">
-                                <h3 className="truncate text-sm font-semibold text-zinc-900 dark:text-zinc-100" data-ai-thread-title>
+                                <h3 className="truncate text-base font-semibold text-white" data-ai-thread-title>
                                     {activeThread.title}
                                 </h3>
                                 <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500">
-                                    <span className="inline-flex items-center rounded-full border border-blue-500/30 bg-blue-500/10 px-2 py-0.5 font-medium text-blue-700 dark:text-blue-300">
+                                    <span className="inline-flex items-center rounded-full border border-violet-900 bg-violet-950/40 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-violet-300">
                                         {modelLabel(activeThread.model)}
                                     </span>
                                     <span>{messages.length} message{messages.length === 1 ? '' : 's'}</span>
@@ -742,13 +727,13 @@ export const AiHomePage = ({ subpath, apiBase = DEFAULT_API_BASE }: PageProps) =
                             <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                                 {confirmDeleteId === activeThread.id ? (
                                     <>
-                                        <span className="text-[11px] text-red-600 dark:text-red-400">Delete this conversation?</span>
+                                        <span className="text-[11px] text-red-400">Delete this conversation?</span>
                                         <button
                                             type="button"
                                             onClick={() => { void removeThread(activeThread.id); }}
                                             disabled={pending === `delete:${activeThread.id}`}
                                             data-ai-delete-confirm={activeThread.id}
-                                            className="inline-flex items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 text-xs font-medium text-red-700 transition hover:bg-red-500/20 disabled:opacity-50 dark:text-red-300"
+                                            className="app-danger-button text-xs"
                                         >
                                             <TrashIcon className="h-3.5 w-3.5" />
                                             {pending === `delete:${activeThread.id}` ? 'Deleting…' : 'Delete'}
@@ -779,7 +764,7 @@ export const AiHomePage = ({ subpath, apiBase = DEFAULT_API_BASE }: PageProps) =
                                             type="button"
                                             onClick={() => setConfirmDeleteId(activeThread.id)}
                                             data-ai-delete={activeThread.id}
-                                            className="inline-flex items-center gap-1 rounded-lg border border-red-500/30 bg-red-500/5 px-2.5 py-1.5 text-xs font-medium text-red-700 transition hover:bg-red-500/10 dark:text-red-300"
+                                            className="app-danger-button text-xs"
                                         >
                                             <TrashIcon className="h-3.5 w-3.5" />
                                             Delete
@@ -789,23 +774,23 @@ export const AiHomePage = ({ subpath, apiBase = DEFAULT_API_BASE }: PageProps) =
                             </div>
                         </header>
                     ) : (
-                        <header className="flex items-center gap-2 border-b border-zinc-200 p-3 dark:border-zinc-800">
+                        <header className="flex items-center gap-2 border-b border-zinc-800 px-4 py-3">
                             <ChatIcon className="h-4 w-4 text-zinc-400" />
-                            <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">No conversation selected</h3>
+                            <h3 className="text-base font-semibold text-zinc-100">No conversation selected</h3>
                         </header>
                     )}
 
-                    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3 sm:max-h-[26rem]" data-ai-transcript>
+                    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4" data-ai-transcript>
                         {threadLoading ? (
                             <p className="text-xs leading-5 text-zinc-500" data-ai-thread-loading>Loading conversation…</p>
                         ) : !activeThread ? (
-                            <p className="app-subtitle" data-ai-chat-empty>
+                            <p className="max-w-md text-sm leading-6 text-zinc-500" data-ai-chat-empty>
                                 Pick a conversation on the left, or create a new thread with the model of your choice.
                             </p>
                         ) : messages.length === 0 ? (
-                            <p className="app-subtitle" data-ai-transcript-empty>
+                            <p className="max-w-md text-sm leading-6 text-zinc-500" data-ai-transcript-empty>
                                 This conversation is empty. Write the first message below — the model answers with the key
-                                configured in <strong>AI settings</strong>.
+                                configured in <strong className="text-zinc-300">AI settings</strong>.
                             </p>
                         ) : (
                             messages.map(message => {
@@ -816,19 +801,21 @@ export const AiHomePage = ({ subpath, apiBase = DEFAULT_API_BASE }: PageProps) =
                                         data-ai-message-role={message.role}
                                         className={`flex flex-col gap-1 ${mine ? 'items-end' : 'items-start'}`}
                                     >
-                                        <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                                            {mine ? 'You' : 'Sidecar AI'}
-                                        </span>
+                                        {!mine && (
+                                            <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                                                Sidecar AI
+                                            </span>
+                                        )}
                                         <div
-                                            className={`max-w-[85%] whitespace-pre-wrap break-words rounded-2xl px-3.5 py-2.5 text-sm leading-6 ${
+                                            className={`max-w-[85%] whitespace-pre-wrap break-words text-sm ${
                                                 mine
-                                                    ? 'bg-blue-600 text-white'
-                                                    : 'border border-zinc-200 bg-white text-zinc-800 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200'
+                                                    ? 'rounded-2xl rounded-br-md bg-blue-600/90 px-3.5 py-2 text-white'
+                                                    : 'rounded-2xl rounded-tl-md border border-zinc-800 bg-zinc-900/70 px-3.5 py-2.5 text-zinc-100'
                                             } ${message.local ? 'opacity-70' : ''}`}
                                         >
                                             {message.content}
                                         </div>
-                                        <span className="text-[10px] text-zinc-400">
+                                        <span className="text-[10px] text-zinc-500">
                                             {message.local ? 'Sending…' : when(message.created_at)}
                                         </span>
                                     </div>
@@ -844,41 +831,43 @@ export const AiHomePage = ({ subpath, apiBase = DEFAULT_API_BASE }: PageProps) =
                         <div ref={transcriptEndRef} />
                     </div>
 
-                    <div className="flex flex-col gap-2 border-t border-zinc-200 p-3 dark:border-zinc-800" data-ai-composer>
-                        <label htmlFor="ai-composer-input" className="sr-only">Message Sidecar AI</label>
-                        <textarea
-                            id="ai-composer-input"
-                            ref={composerRef}
-                            value={draft}
-                            onChange={event => setDraft(event.target.value)}
-                            onKeyDown={event => {
-                                if (event.key === 'Enter' && !event.shiftKey) {
-                                    event.preventDefault();
-                                    void sendMessage();
-                                }
-                            }}
-                            rows={3}
-                            maxLength={MAX_PROMPT}
-                            spellCheck
-                            disabled={!activeThread || pending === 'send'}
-                            placeholder={activeThread ? 'Ask Sidecar AI anything…' : 'Select a conversation first'}
-                            data-ai-composer-input
-                            className="app-control min-h-[5rem] w-full resize-y px-3 py-2 text-sm"
-                        />
-                        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                            <p className="text-[11px] leading-4 text-zinc-500">
-                                Enter sends · Shift+Enter adds a line · {activeThread ? modelLabel(activeThread.model) : 'no model yet'}
-                            </p>
-                            <button
-                                type="button"
-                                onClick={() => { void sendMessage(); }}
-                                disabled={!activeThread || pending === 'send' || draft.trim().length === 0}
-                                data-ai-send
-                                className="app-primary-button shrink-0 text-xs"
-                            >
-                                <SendIcon className="h-3.5 w-3.5" />
-                                {pending === 'send' ? 'Sending…' : 'Send'}
-                            </button>
+                    <div className="border-t border-zinc-800 p-3" data-ai-composer>
+                        <div className="flex flex-col gap-2">
+                            <label htmlFor="ai-composer-input" className="sr-only">Message Sidecar AI</label>
+                            <textarea
+                                id="ai-composer-input"
+                                ref={composerRef}
+                                value={draft}
+                                onChange={event => setDraft(event.target.value)}
+                                onKeyDown={event => {
+                                    if (event.key === 'Enter' && !event.shiftKey) {
+                                        event.preventDefault();
+                                        void sendMessage();
+                                    }
+                                }}
+                                rows={3}
+                                maxLength={MAX_PROMPT}
+                                spellCheck
+                                disabled={!activeThread || pending === 'send'}
+                                placeholder={activeThread ? 'Ask Sidecar AI anything…' : 'Select a conversation first'}
+                                data-ai-composer-input
+                                className="app-control min-h-[5rem] w-full resize-y px-3 py-2 text-sm"
+                            />
+                            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                                <p className="text-[11px] leading-4 text-zinc-500">
+                                    Enter sends · Shift+Enter adds a line · {activeThread ? modelLabel(activeThread.model) : 'no model yet'}
+                                </p>
+                                <button
+                                    type="button"
+                                    onClick={() => { void sendMessage(); }}
+                                    disabled={!activeThread || pending === 'send' || draft.trim().length === 0}
+                                    data-ai-send
+                                    className="app-primary-button shrink-0 text-xs"
+                                >
+                                    <SendIcon className="h-3.5 w-3.5" />
+                                    {pending === 'send' ? 'Sending…' : 'Send'}
+                                </button>
+                            </div>
                         </div>
                     </div>
                 </section>
@@ -889,11 +878,11 @@ export const AiHomePage = ({ subpath, apiBase = DEFAULT_API_BASE }: PageProps) =
                 <section
                     id="ai-config-panel"
                     data-ai-config
-                    className="app-panel-muted flex flex-col gap-2 p-3"
+                    className="app-panel-muted flex flex-col gap-2 p-4"
                 >
                     <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="min-w-0">
-                            <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">OpenRouter API key</p>
+                            <p className="text-sm font-semibold text-zinc-100">OpenRouter API key</p>
                             <p className="mt-0.5 text-[11px] leading-5 text-zinc-500">
                                 Administrators only. The key is stored server-side by Sidecar and never sent back to this
                                 page — the browser only ever learns whether one is configured.
@@ -906,8 +895,8 @@ export const AiHomePage = ({ subpath, apiBase = DEFAULT_API_BASE }: PageProps) =
                                 data-ai-config-state={config.hasApiKey ? 'configured' : 'missing'}
                                 className={`inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${
                                     config.hasApiKey
-                                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                                        : 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                                        ? 'border-emerald-900 bg-emerald-950/60 text-emerald-300'
+                                        : 'border-amber-900/60 bg-amber-950/40 text-amber-300'
                                 }`}
                             >
                                 {config.hasApiKey ? 'Key configured' : 'No key yet'}
@@ -916,7 +905,7 @@ export const AiHomePage = ({ subpath, apiBase = DEFAULT_API_BASE }: PageProps) =
                     </div>
 
                     {configError && (
-                        <p role="alert" data-ai-config-error className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-2 text-xs leading-5 text-red-700 dark:text-red-300">
+                        <p role="alert" data-ai-config-error className="rounded-lg border border-red-900/60 bg-red-950/40 px-2.5 py-2 text-xs leading-5 text-red-300">
                             {configError}
                         </p>
                     )}
@@ -933,7 +922,7 @@ export const AiHomePage = ({ subpath, apiBase = DEFAULT_API_BASE }: PageProps) =
                             spellCheck={false}
                             maxLength={512}
                             data-ai-config-key
-                            className="app-control h-9 w-full px-3 font-mono text-sm sm:max-w-md"
+                            className="app-control h-9 w-full px-3 font-mono text-sm"
                         />
                         <button
                             type="button"
@@ -952,7 +941,7 @@ export const AiHomePage = ({ subpath, apiBase = DEFAULT_API_BASE }: PageProps) =
                     </p>
                 </section>
             )}
-        </section>
+        </div>
     );
 };
 
@@ -993,7 +982,7 @@ export const AiSummaryWidget = ({ accountDisplayName }: WidgetProps) => {
                     <SparklesIcon className="h-3.5 w-3.5" />
                     Sidecar AI
                 </p>
-                <h3 className="app-title">AI conversations</h3>
+                <h3 className="text-base font-semibold">AI conversations</h3>
             </header>
             {failed ? (
                 <p className="app-subtitle">Sidecar AI is unavailable right now.</p>
