@@ -123,8 +123,8 @@ const MAX_IMPORT_THREADS = 500;
 const MAX_IMPORT_MESSAGES = 5000;
 const IMPORT_BATCH = 100;
 
-/** An OpenRouter model id such as `openai/gpt-4o-mini`; also allows a custom `vendor/model[:tag]` id. */
-const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+/** An OpenRouter / sidecar-ai model id such as `openai/gpt-4o-mini` (matches backend catalog regex including `@` and `+`). */
+const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/;
 
 /** The one secret this plugin owns: `ctx.secrets` key holding the OpenRouter API key (never read from host settings). */
 const API_KEY_SECRET = 'openrouter_api_key';
@@ -221,6 +221,7 @@ type AgentView = {
     sortOrder: number;
     availableAssets: string[];
     assetsUpdatedAt: string | null;
+    model: string | null;
     systemPrompt?: string;
     builtIn?: boolean;
 };
@@ -245,6 +246,7 @@ const FALLBACK_AGENT: AgentView & { systemPrompt: string } = {
     sortOrder: 0,
     availableAssets: [],
     assetsUpdatedAt: null,
+    model: null,
     builtIn: true,
 };
 
@@ -290,7 +292,7 @@ const toSlotList = (value: unknown): string[] => {
 };
 
 const AGENT_COLUMNS = `a.id, a.display_name, a.role, a.tagline, a.description, a.accent_color, a.greeting, a.system_prompt,
-    a.suggested_prompts, a.sprite_config, a.enabled, a.sort_order,
+    a.suggested_prompts, a.sprite_config, a.enabled, a.sort_order, a.model,
     COALESCE((SELECT array_agg(s.slot) FROM ai_agent_assets s WHERE s.agent_id = a.id), '{}') AS available_assets,
     (SELECT to_char(max(s.updated_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') FROM ai_agent_assets s WHERE s.agent_id = a.id) AS assets_updated_at`;
 
@@ -310,6 +312,7 @@ const toAgentView = (row: Record<string, unknown>, includePrompt: boolean): Agen
         sortOrder: Number.isFinite(Number(row.sort_order)) ? Number(row.sort_order) : 0,
         availableAssets: toSlotList(row.available_assets),
         assetsUpdatedAt: typeof row.assets_updated_at === 'string' ? row.assets_updated_at : null,
+        model: typeof row.model === 'string' && row.model.trim().length > 0 && MODEL_ID.test(row.model.trim()) ? row.model.trim() : null,
     };
     if (includePrompt) view.systemPrompt = text(row.system_prompt, MAX_AGENT_PROMPT);
     return view;
@@ -342,22 +345,28 @@ const publicAgent = (agent: AgentView): AgentView => {
 };
 
 /** What a turn needs from a character: its name and system prompt, resolved dynamically (deleted/unknown -> generic). */
-type ResolvedAgent = { id: string; name: string; systemPrompt: string };
+type ResolvedAgent = { id: string; name: string; systemPrompt: string; model: string | null };
 
 const resolveAgent = async (database: SqlExecutor, requested: unknown): Promise<ResolvedAgent> => {
     const id = agentSlug(requested);
     if (id && id !== FALLBACK_AGENT_ID) {
         const rows = await database.query(
-            'SELECT a.id, a.display_name, a.system_prompt FROM ai_agents a WHERE a.id = $1 LIMIT 1',
+            'SELECT a.id, a.display_name, a.system_prompt, a.model FROM ai_agents a WHERE a.id = $1 LIMIT 1',
             [id],
         );
         const row = rows[0];
         if (row && typeof row.id === 'string') {
             const prompt = text(row.system_prompt, MAX_AGENT_PROMPT).trim();
-            return { id: row.id, name: text(row.display_name, 80).trim() || row.id, systemPrompt: prompt || FALLBACK_AGENT.systemPrompt };
+            const rawModel = typeof row.model === 'string' ? row.model.trim() : '';
+            return {
+                id: row.id,
+                name: text(row.display_name, 80).trim() || row.id,
+                systemPrompt: prompt || FALLBACK_AGENT.systemPrompt,
+                model: rawModel.length > 0 && MODEL_ID.test(rawModel) ? rawModel : null,
+            };
         }
     }
-    return { id: FALLBACK_AGENT_ID, name: FALLBACK_AGENT.displayName, systemPrompt: FALLBACK_AGENT.systemPrompt };
+    return { id: FALLBACK_AGENT_ID, name: FALLBACK_AGENT.displayName, systemPrompt: FALLBACK_AGENT.systemPrompt, model: null };
 };
 
 /** New threads default to the first enabled custom character, else the generic assistant. */
@@ -1316,11 +1325,13 @@ const postMessage = async (raw: unknown) => {
         /* ---- sidecar-ai backend: an asynchronous durable run ---- */
         if (backend.mode === 'sidecar_ai' && backend.sidecar && reservationToken) {
             // The documented strict v1 body: exactly agent, messages, context, model?, ref (no `team`, no `ref.runId`).
+            // A character's own model wins over the global default; `agent.model` is deliberately left out (top-level `model` only).
+            const effectiveModel = agent.model ?? backend.model ?? null;
             const payload = {
                 agent: { id: agentId, displayName: agent.name, instructions: agent.systemPrompt },
                 messages: capHistory(history),
                 context: contextItems.map(item => ({ kind: item.kind, label: item.label.slice(0, 300), detail: item.detail ? item.detail.slice(0, 500) : null })),
-                ...(backend.model ? { model: backend.model } : {}),
+                ...(effectiveModel ? { model: effectiveModel } : {}),
                 ref: { threadId, ownerId: userId, userMessageId },
             };
             const timer = timeoutController(CREATE_RUN_TIMEOUT_MS, ctx.signal);
@@ -1370,7 +1381,8 @@ const postMessage = async (raw: unknown) => {
 
         const threadModel = typeof thread.model === 'string' && MODEL_ID.test(thread.model) ? thread.model : DEFAULT_MODEL;
         // A model chosen for this very thread wins; threads on the stock default follow the configured default model.
-        const model = threadModel !== DEFAULT_MODEL ? threadModel : backend.model ?? DEFAULT_MODEL;
+        // A character's own model overrides everything; then the thread's model, then the configured default.
+        const model = agent.model ?? (threadModel !== DEFAULT_MODEL ? threadModel : backend.model ?? DEFAULT_MODEL);
         const completion = await completeChat(apiKey, model, messages, ctx.signal);
         if (!completion.ok) return { status: 503, body: { error: completion.error, userMessage } };
 
@@ -1883,6 +1895,11 @@ const spriteConfigSchema = z.object({
     pingpongStates: z.array(z.enum(SPRITE_STATES)).max(SPRITE_STATES.length),
 }).partial().strict();
 
+/** Empty / whitespace -> null (use the default model); otherwise a model id (<= 100 chars, MODEL_ID shape). */
+const agentModelSchema = z.union([z.string().max(200), z.null()])
+    .transform(value => (value === null || value.trim().length === 0 ? null : value.trim()))
+    .refine(value => value === null || (value.length <= 100 && MODEL_ID.test(value)), 'Unknown model id.');
+
 const agentFieldShape = {
     displayName: z.string().trim().min(1).max(80),
     role: z.string().trim().max(200),
@@ -1911,6 +1928,7 @@ const createAgentSchema = z.object({
     spriteConfig: agentFieldShape.spriteConfig.optional(),
     enabled: agentFieldShape.enabled.optional(),
     sortOrder: agentFieldShape.sortOrder.optional(),
+    model: agentModelSchema.optional(),
 }).strict();
 
 const updateAgentSchema = z.object({
@@ -1925,6 +1943,7 @@ const updateAgentSchema = z.object({
     spriteConfig: agentFieldShape.spriteConfig.optional(),
     enabled: agentFieldShape.enabled.optional(),
     sortOrder: agentFieldShape.sortOrder.optional(),
+    model: agentModelSchema.optional(),
 }).strict().refine(value => Object.keys(value).length > 0, 'Nothing to update.');
 
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -1986,6 +2005,118 @@ const listAgents = async (raw: unknown) => {
     }
 };
 
+/**
+ * Optional pre-flight against the Sidecar AI backend (`POST /v1/models/validate`, 4 s). Returns an error code only when the backend
+ * answers 200 with `ok: false`; a 404 (older backend), any other status, a timeout or no backend falls back to the local MODEL_ID check
+ * that the request schema has already applied, so offline / OpenRouter-only editing keeps working.
+ */
+const validateAgentModel = async (ctx: RouteContext, _agentId: string, model: string | null): Promise<string | null> => {
+    if (model === null || !ctx.secrets) return null;
+    let cfg: BackendConfig;
+    try {
+        cfg = await loadBackend(ctx.secrets);
+    } catch (error) {
+        if (isTxBlocked(error)) throw error;
+        return null;
+    }
+    if (!cfg.sidecar) return null;
+    const timer = timeoutController(4000, ctx.signal);
+    try {
+        // Backend /v1/models/validate validates the model independently of the key, but its schema requires a built-in agent key.
+        const response = await sidecarRequest(cfg.sidecar, 'POST', '/v1/models/validate', { models: { dispatcher: model } }, { accept: 'application/json' }, timer.signal);
+        if (response.status !== 200) {
+            await response.body?.cancel().catch(() => undefined);
+            return null;
+        }
+        const body: unknown = await response.json().catch(() => null);
+        const results = isRecord(body) && Array.isArray(body.results) ? body.results : [];
+        const first = results[0];
+        if (isRecord(first) && first.ok === false) {
+            const code = typeof first.code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(first.code) ? first.code : 'model_not_allowed';
+            return code;
+        }
+        return null;
+    } catch {
+        return null;
+    } finally {
+        timer.clear();
+    }
+};
+
+type ModelChoice = { id: string; label: string; selectable: boolean; default: boolean; toolCalling?: 'yes' | 'no' | 'unknown' | boolean; contextLength?: number | null; provider?: string | null; vision?: boolean; reason?: string | null };
+const MAX_MODEL_CHOICES = 500;
+
+const toModelChoice = (item: unknown): ModelChoice | null => {
+    if (!isRecord(item) || typeof item.id !== 'string' || item.id.length === 0 || item.id.length > 128) return null;
+    const choice: ModelChoice = {
+        id: item.id,
+        label: typeof item.label === 'string' && item.label.trim().length > 0 ? item.label.trim().slice(0, 160) : item.id,
+        selectable: item.selectable !== false,
+        default: item.default === true,
+    };
+    if (typeof item.toolCalling === 'boolean' || item.toolCalling === 'yes' || item.toolCalling === 'no' || item.toolCalling === 'unknown') choice.toolCalling = item.toolCalling;
+    if (typeof item.contextLength === 'number' && Number.isFinite(item.contextLength)) choice.contextLength = item.contextLength;
+    if (typeof item.provider === 'string') choice.provider = item.provider.slice(0, 80);
+    if (typeof item.vision === 'boolean') choice.vision = item.vision;
+    if (typeof item.reason === 'string') choice.reason = item.reason.slice(0, 200);
+    return choice;
+};
+
+/** GET models — selectable model catalog of the Sidecar AI backend (empty + `manual` for OpenRouter-direct / unconfigured). */
+const listModels = async (raw: unknown) => {
+    const ctx = asContext(raw);
+    const secrets = ctx.secrets;
+    if (!secrets) return fail(503, 'unavailable');
+    if (!actorUserId(ctx.actor)) return fail(401, 'unauthenticated');
+    try {
+        const cfg = await loadBackend(secrets);
+        if (!cfg.sidecar) {
+            return ok({ backendMode: cfg.mode, defaultModel: cfg.model ?? DEFAULT_MODEL, mode: 'manual', choices: [], source: cfg.mode });
+        }
+        const timer = timeoutController(5000, ctx.signal);
+        try {
+            const response = await sidecarRequest(cfg.sidecar, 'GET', '/v1/models', undefined, { accept: 'application/json' }, timer.signal);
+            if (response.ok) {
+                const body: unknown = await response.json().catch(() => null);
+                const data = isRecord(body) ? body : null;
+                if (data && Array.isArray(data.choices)) {
+                    const choices = data.choices.map(toModelChoice).filter((item): item is ModelChoice => item !== null).slice(0, MAX_MODEL_CHOICES);
+                    const catalogDefault = typeof data.default === 'string' && data.default.length > 0 && data.default.length <= 128
+                        ? data.default
+                        : choices.find(item => item.default)?.id ?? DEFAULT_MODEL;
+                    const defaultModel = cfg.model ?? catalogDefault;
+                    const meta = isRecord(data.metadata) ? data.metadata : {};
+                    return ok({
+                        backendMode: 'sidecar_ai',
+                        defaultModel,
+                        mode: typeof data.mode === 'string' ? data.mode.slice(0, 40) : 'legacy_allowlist',
+                        choices,
+                        source: typeof meta.source === 'string' ? meta.source.slice(0, 40) : 'models',
+                    });
+                }
+            } else {
+                await response.body?.cancel().catch(() => undefined);
+            }
+        } catch {
+            // fall through to the /v1/status fallback
+        } finally {
+            timer.clear();
+        }
+        const health = await backendHealth(cfg.sidecar, ctx.signal);
+        const defaultModel = health.defaultModel ?? cfg.model ?? DEFAULT_MODEL;
+        return ok({
+            backendMode: 'sidecar_ai',
+            defaultModel,
+            mode: 'legacy_allowlist',
+            choices: health.allowedModels.map(id => ({ id, label: id, selectable: true, default: id === defaultModel })),
+            source: 'status',
+        });
+    } catch (error) {
+        if (isTxBlocked(error)) throw error;
+        return fail(503, 'unavailable');
+    }
+};
+
 /** POST agents — create or upsert (replace) one character. Image assets are uploaded separately. */
 const createAgent = async (raw: unknown) => {
     const ctx = asContext(raw);
@@ -2000,6 +2131,8 @@ const createAgent = async (raw: unknown) => {
     const body = parsed.data;
 
     try {
+        const rejected = await validateAgentModel(ctx, body.id, body.model ?? null);
+        if (rejected) return fail(400, rejected);
         const existing = await database.query('SELECT 1 AS present FROM ai_agents WHERE id = $1', [body.id]);
         if (existing.length === 0) {
             const counted = await database.query('SELECT count(*)::int AS total FROM ai_agents');
@@ -2008,20 +2141,22 @@ const createAgent = async (raw: unknown) => {
         const sprite = { ...DEFAULT_SPRITE_CONFIG, ...(body.spriteConfig ?? {}) };
         await database.query(
             `INSERT INTO ai_agents (id, display_name, role, tagline, description, accent_color, greeting, system_prompt,
-                                    suggested_prompts, sprite_config, enabled, sort_order)
+                                    suggested_prompts, sprite_config, enabled, sort_order, model)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11,
-                     COALESCE($12::int, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM ai_agents)))
+                     COALESCE($12::int, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM ai_agents)), $13::text)
              ON CONFLICT (id) DO UPDATE SET
                  display_name = EXCLUDED.display_name, role = EXCLUDED.role, tagline = EXCLUDED.tagline,
                  description = EXCLUDED.description, accent_color = EXCLUDED.accent_color, greeting = EXCLUDED.greeting,
                  system_prompt = EXCLUDED.system_prompt, suggested_prompts = EXCLUDED.suggested_prompts,
                  sprite_config = EXCLUDED.sprite_config, enabled = EXCLUDED.enabled,
                  sort_order = CASE WHEN $12::int IS NULL THEN ai_agents.sort_order ELSE EXCLUDED.sort_order END,
+                 model = EXCLUDED.model,
                  updated_at = NOW()`,
             [
                 body.id, body.displayName, body.role ?? '', body.tagline ?? '', body.description ?? '',
                 body.accentColor ?? FALLBACK_AGENT.accentColor, body.greeting ?? '', body.systemPrompt ?? '',
                 JSON.stringify(body.suggestedPrompts ?? []), JSON.stringify(sprite), body.enabled ?? true, body.sortOrder ?? null,
+                body.model ?? null,
             ],
         );
         const item = await agentRowById(database, body.id, true);
@@ -2069,6 +2204,11 @@ const updateAgent = async (raw: unknown) => {
         }
         if (body.enabled !== undefined) set('enabled', body.enabled);
         if (body.sortOrder !== undefined) set('sort_order', body.sortOrder);
+        if (body.model !== undefined) {
+            const rejected = await validateAgentModel(ctx, id, body.model);
+            if (rejected) return fail(400, rejected);
+            set('model', body.model, '::text');
+        }
 
         const updated = await database.query(
             `UPDATE ai_agents SET ${sets.join(', ')}, updated_at = NOW() WHERE id = $1 RETURNING id`,
@@ -2326,6 +2466,7 @@ const aiThreadsContextProvider = {
 /** Route ids MUST match `apiRoutes[].id`; method, path and permission come from the manifest only. */
 export const routes = [
     { id: 'get-status', handler: getStatus },
+    { id: 'list-models', handler: listModels },
     { id: 'list-threads', handler: listThreads },
     { id: 'create-thread', handler: createThread },
     { id: 'get-thread', handler: getThread },

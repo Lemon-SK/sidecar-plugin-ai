@@ -62,6 +62,7 @@ built-in Assistant (its name and prompt are looked up live from `ai_agents` on e
 - **Add / Edit** form: display name, ID (a lowercase slug, generated from the name on create), role, tagline, accent colour,
   greeting, system prompt, suggested prompts (one per line, up to 8), description, sprite animation (`frames`, `fps`,
   ping-pong states) and a file input per image slot. PNG, JPEG and WebP are accepted, up to **2.5 MiB per slot**.
+- **Model** (optional, per character; v2.0.1): a searchable list of the Sidecar AI backend's selectable models (`GET models`), or a plain text input for OpenRouter-direct / offline setups. Empty = use the default model. The model is stored in `ai_agents.model`, sent as the top-level `model` of `POST /v1/runs` (or used for the OpenRouter call), shown as a small badge, and preserved in `.json` character packs. A pack model the backend rejects is skipped on import (the character uses the default).
 - Every image is uploaded in **≤ 96 KB base64 chunks**, so each HTTP request stays far below the host's 256 KiB JSON limit
   even for large images.
 
@@ -168,8 +169,9 @@ injected.
 | Route | Permission | Notes |
 | --- | --- | --- |
 | `GET status` | `read` | `{ mode, backend: { ready, defaultModel, allowedModels } \| null, openrouter, agents[], defaultAgent }` — `agents` is the live roster of enabled characters (the built-in Assistant when there are none) |
+| `GET models` | `read` | `{ backendMode, defaultModel, mode, choices[], source }`: the Sidecar AI backend's `GET /v1/models` (falls back to `/v1/status` `allowedModels` on `404`); `choices: []` and `mode: 'manual'` for OpenRouter-direct / unconfigured |
 | `GET agents` | `read` | `{ items[], usingFallback, fallback }`, ordered `sort_order ASC, created_at ASC`; each item has `availableAssets: string[]` and `assetsUpdatedAt` (never image bytes); `systemPrompt` for administrators only |
-| `POST agents` | `manage_settings` | create or upsert one character: `id` (`/^[a-z0-9][a-z0-9_-]{0,47}$/`), `displayName`, and optional `role`, `tagline`, `description`, `accentColor`, `greeting`, `systemPrompt`, `suggestedPrompts`, `spriteConfig`, `enabled`, `sortOrder` |
+| `POST agents` | `manage_settings` | create or upsert one character: `id` (`/^[a-z0-9][a-z0-9_-]{0,47}$/`), `displayName`, and optional `role`, `tagline`, `description`, `accentColor`, `greeting`, `systemPrompt`, `suggestedPrompts`, `spriteConfig`, `enabled`, `sortOrder`, `model` (`null` / `''` = default; checked against the backend's `POST /v1/models/validate` when available → `400 model_not_allowed`) |
 | `PUT agents/:id` · `DELETE agents/:id` | `manage_settings` | partial update · delete (cascades images and pending chunks) |
 | `GET agents/:id/assets/:slot` | `read` | the raw image bytes, `content-type: image/png \| image/jpeg \| image/webp` |
 | `PUT agents/:id/assets/:slot` | `manage_settings` | `{ mimeType, data }` or chunked `{ uploadId, mimeType, chunkIndex, totalChunks, data }` (each chunk ≤ 150,000 base64 characters; the client sends 96 KB). Answers `202 { complete: false }` until every chunk `0..totalChunks-1` is present, then validates, stores and answers `200 { complete: true, assetsUpdatedAt }` |
@@ -186,7 +188,7 @@ injected.
 
 - `ai_threads(id, user_id, title, model, status, created_at, updated_at, agent_id DEFAULT 'assistant', active_run_id, last_event_seq, active_run_idempotency_key)`
 - `ai_messages(id, thread_id → ai_threads ON DELETE CASCADE, role, content, created_at, agent_id, run_id)`
-- `ai_agents(id, display_name, role, tagline, description, accent_color, greeting, system_prompt, suggested_prompts JSONB, sprite_config JSONB, enabled, sort_order, created_at, updated_at)`
+- `ai_agents(id, display_name, role, tagline, description, accent_color, greeting, system_prompt, suggested_prompts JSONB, sprite_config JSONB, enabled, sort_order, model, created_at, updated_at)`
 - `ai_agent_assets(agent_id → ai_agents ON DELETE CASCADE, slot, mime_type, data_base64, updated_at)` — one image per slot
 - `ai_agent_asset_chunks(agent_id → ai_agents ON DELETE CASCADE, slot, upload_id, chunk_index, total_chunks, mime_type, chunk_data, created_at)` — temporary parking for chunked uploads (deleted on completion; abandoned uploads expire after an hour)
 

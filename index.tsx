@@ -46,6 +46,8 @@ type AgentInfo = {
     sortOrder: number;
     availableAssets: string[];
     assetsUpdatedAt: string | null;
+    /** Optional per-character model id; `null` = use the default model. */
+    model: string | null;
     systemPrompt?: string;
 };
 
@@ -67,10 +69,17 @@ const FALLBACK_AGENT: AgentInfo = {
     sortOrder: 0,
     availableAssets: [],
     assetsUpdatedAt: null,
+    model: null,
     systemPrompt: 'You are a helpful, concise IT assistant.',
 };
 
 const AGENT_SLUG = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/;
+/** A usable model id (<= 100 chars) or `null`. */
+const modelOf = (value: unknown): string | null => {
+    const trimmed = typeof value === 'string' ? value.trim() : '';
+    return trimmed.length > 0 && trimmed.length <= 100 && MODEL_ID.test(trimmed) ? trimmed : null;
+};
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
 const ASSET_SLOTS = ['avatar', 'portrait', 'idle', 'thinking', 'working', 'success', 'warning', 'excited', 'offline'] as const;
 type AssetSlot = (typeof ASSET_SLOTS)[number];
@@ -103,6 +112,7 @@ const parseAgent = (value: unknown): AgentInfo | null => {
         sortOrder: Number.isFinite(Number(value.sortOrder)) ? Number(value.sortOrder) : 0,
         availableAssets: strings(value.availableAssets).filter(slot => (ASSET_SLOTS as readonly string[]).includes(slot)),
         assetsUpdatedAt: typeof value.assetsUpdatedAt === 'string' ? value.assetsUpdatedAt : null,
+        model: modelOf(value.model),
         ...(typeof value.systemPrompt === 'string' ? { systemPrompt: value.systemPrompt } : {}),
     };
 };
@@ -366,6 +376,9 @@ const ERROR_COPY: Record<string, string> = {
     unsupported_media_type: 'Only PNG, JPEG or WebP images are accepted.',
     payload_too_large: 'That image is larger than 2.5 MB.',
     limit_reached: 'The maximum number of characters is installed.',
+    model_not_allowed: 'That model is not allowed by the Sidecar AI backend. Pick one from the list or use the default.',
+    model_invalid: 'That model id is not valid. Check the spelling (for example anthropic/claude-sonnet-4).',
+    model_catalog_unavailable: 'The Sidecar AI backend could not load its model list right now. Try again, or enter a model id by hand.',
 };
 const errorCopy = (code: string): string => ERROR_COPY[code] ?? 'The request failed. Try again.';
 
@@ -1180,7 +1193,7 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
                     <header style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 12px', borderBottom: `1px solid ${T.border}`, background: `linear-gradient(135deg, ${agent.accentColor}22, transparent)` }}>
                         <AgentAvatar agent={agent} state={avatarState} size={44} />
                         <div style={{ minWidth: 0, flex: 1 }}>
-                            <div style={{ fontWeight: 600, fontSize: 15 }}>{agent.displayName}</div>
+                            <div style={{ fontWeight: 600, fontSize: 15 }}>{agent.displayName} <ModelBadge model={agent.model} /></div>
                             <div style={{ fontSize: 11.5, color: T.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{agent.role}</div>
                         </div>
                         <button type="button" onClick={newChat} aria-label="New chat" title="New chat" style={{ background: 'transparent', border: 0, color: T.muted, cursor: 'pointer', padding: 4 }}><Icon path={ICON.plus} /></button>
@@ -1419,6 +1432,7 @@ type PackCharacter = {
     enabled: boolean;
     sortOrder: number;
     spriteConfig: SpriteConfig;
+    model: string | null;
     assets: Partial<Record<AssetSlot, string>>;
 };
 
@@ -1461,6 +1475,7 @@ const exportCharacter = async (
         enabled: agent.enabled,
         sortOrder: agent.sortOrder,
         spriteConfig: agent.spriteConfig,
+        model: agent.model,
         assets,
     };
 };
@@ -1486,6 +1501,10 @@ const toImportEntry = (value: unknown): ImportEntry | null => {
     }
     if (typeof value.enabled === 'boolean') body.enabled = value.enabled;
     if (Number.isInteger(value.sortOrder)) body.sortOrder = Math.max(-1_000_000, Math.min(1_000_000, value.sortOrder as number));
+    {
+        const packModel = modelOf(value.model);
+        if (packModel) body.model = packModel;
+    }
     if (isRecord(value.spriteConfig)) {
         const sprite: Record<string, unknown> = {};
         const frames = Number(value.spriteConfig.frames);
@@ -1525,11 +1544,70 @@ const packEntries = (value: unknown): ImportEntry[] | string => {
     return entries.length > 0 ? entries.slice(0, 64) : 'This file does not contain any characters.';
 };
 
+type ModelChoice = { id: string; label: string; selectable: boolean; default: boolean; vision: boolean };
+type ModelCatalog = { loaded: boolean; backendMode: string; defaultModel: string; mode: string; choices: ModelChoice[] };
+const EMPTY_CATALOG: ModelCatalog = { loaded: false, backendMode: 'unconfigured', defaultModel: '', mode: 'manual', choices: [] };
+
+const parseModelCatalog = (body: unknown): ModelCatalog => {
+    if (!isRecord(body)) return EMPTY_CATALOG;
+    const choices = Array.isArray(body.choices)
+        ? body.choices.flatMap((item): ModelChoice[] => {
+            if (!isRecord(item) || typeof item.id !== 'string' || item.id.length === 0) return [];
+            return [{ id: item.id, label: str(item.label).trim() || item.id, selectable: item.selectable !== false, default: item.default === true, vision: item.vision === true }];
+        })
+        : [];
+    return { loaded: true, backendMode: str(body.backendMode, 'unconfigured'), defaultModel: str(body.defaultModel), mode: str(body.mode, 'manual'), choices };
+};
+
+/** Per-character model: a searchable list when the Sidecar AI backend publishes a catalog, a plain text input otherwise. */
+const ModelPicker = ({ value, catalog, onChange }: { value: string; catalog: ModelCatalog; onChange: (model: string) => void }) => {
+    const selectable = catalog.choices.filter(choice => choice.selectable);
+    const [filter, setFilter] = useState('');
+    const [custom, setCustom] = useState(() => value.length > 0 && !selectable.some(choice => choice.id === value));
+    const defaultLabel = `Use default${catalog.defaultModel ? ` (${catalog.defaultModel})` : ''}`;
+    const needle = filter.trim().toLowerCase();
+    const shown = selectable.filter(choice => needle.length === 0 || choice.id.toLowerCase().includes(needle) || choice.label.toLowerCase().includes(needle) || choice.id === value);
+    const asList = selectable.length > 0 && !custom;
+    return (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5, color: T.muted }}>
+            <span style={{ fontWeight: 600, color: T.text }}>Model</span>
+            {asList ? (
+                <>
+                    <input style={inputStyle} value={filter} placeholder="Filter models…" aria-label="Filter models" onChange={event => setFilter(event.target.value)} />
+                    <select style={inputStyle} aria-label="Model" value={value} onChange={event => onChange(event.target.value)}>
+                        <option value="">{defaultLabel}</option>
+                        {value.length > 0 && !shown.some(choice => choice.id === value) ? (
+                            <option value={value}>{value} (current)</option>
+                        ) : null}
+                        {shown.map(choice => (
+                            <option key={choice.id} value={choice.id}>{choice.label === choice.id ? choice.id : `${choice.label} (${choice.id})`}{choice.vision ? ' [vision]' : ''}</option>
+                        ))}
+                    </select>
+                </>
+            ) : (
+                <input style={inputStyle} aria-label="Model" value={value} maxLength={100} spellCheck={false} placeholder={defaultLabel || 'Use default (anthropic/claude-sonnet-4)'} onChange={event => onChange(event.target.value)} />
+            )}
+            <span style={{ fontSize: 11.5, color: T.dim, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <span>{asList ? 'Leave on default to follow the backend’s default model.' : 'Optional. Leave empty to use the default model.'}</span>
+                {selectable.length > 0 ? (
+                    <button type="button" className="app-secondary-button" onClick={() => setCustom(current => !current)} style={{ padding: '1px 8px', fontSize: 11.5 }}>
+                        {custom ? 'Pick from list' : 'Enter a custom model ID'}
+                    </button>
+                ) : null}
+            </span>
+        </div>
+    );
+};
+
+const ModelBadge = ({ model }: { model: string | null }) => (model ? (
+    <span title={`Uses model ${model}`} style={{ fontSize: 10.5, fontWeight: 500, color: T.muted, border: `1px solid ${T.border}`, borderRadius: 999, padding: '0 6px', maxWidth: '14rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'inline-block', verticalAlign: 'middle' }}>{model}</span>
+) : null);
+
 const SPRITE_STATE_LABEL: Record<string, string> = { sleepy: 'sleepy (offline strip)' };
 
 type FormState = {
     id: string; displayName: string; role: string; tagline: string; description: string; accentColor: string; greeting: string;
-    systemPrompt: string; prompts: string; frames: string; fps: string; pingpong: string[]; enabled: boolean;
+    systemPrompt: string; prompts: string; frames: string; fps: string; pingpong: string[]; enabled: boolean; model: string;
 };
 
 const formFrom = (agent: AgentInfo | null): FormState => ({
@@ -1546,12 +1624,14 @@ const formFrom = (agent: AgentInfo | null): FormState => ({
     fps: String(agent?.spriteConfig.fps ?? DEFAULT_SPRITE.fps),
     pingpong: agent?.spriteConfig.pingpongStates ?? DEFAULT_SPRITE.pingpongStates,
     enabled: agent?.enabled ?? true,
+    model: agent?.model ?? '',
 });
 
 type Notice = { tone: 'ok' | 'error'; text: string };
 
-const CharacterForm = ({ base, agent, existingIds, onSaved, onCancel }: {
+const CharacterForm = ({ base, agent, existingIds, models, onSaved, onCancel }: {
     base: string;
+    models: ModelCatalog;
     agent: AgentInfo | null;
     existingIds: readonly string[];
     onSaved: (text: string) => void;
@@ -1586,6 +1666,8 @@ const CharacterForm = ({ base, agent, existingIds, onSaved, onCancel }: {
         const fps = Number(form.fps);
         if (!Number.isInteger(frames) || frames < 1 || frames > 64) return setError('Frames must be a whole number from 1 to 64.');
         if (!Number.isInteger(fps) || fps < 1 || fps > 60) return setError('FPS must be a whole number from 1 to 60.');
+        const modelValue = form.model.trim();
+        if (modelValue && !modelOf(modelValue)) return setError(errorCopy('model_invalid'));
 
         const body = {
             displayName,
@@ -1598,6 +1680,7 @@ const CharacterForm = ({ base, agent, existingIds, onSaved, onCancel }: {
             suggestedPrompts: form.prompts.split('\n').map(line => line.trim()).filter(Boolean).slice(0, 8),
             spriteConfig: { frames, fps, pingpongStates: form.pingpong },
             enabled: form.enabled,
+            model: modelValue || null,
         };
         setBusy(true);
         setProgress('Saving character…');
@@ -1666,6 +1749,7 @@ const CharacterForm = ({ base, agent, existingIds, onSaved, onCancel }: {
                 <FieldLabel label="Role"><input style={inputStyle} value={form.role} maxLength={200} onChange={event => update({ role: event.target.value })} /></FieldLabel>
                 <FieldLabel label="Tagline"><input style={inputStyle} value={form.tagline} maxLength={300} onChange={event => update({ tagline: event.target.value })} /></FieldLabel>
             </>)}
+            <ModelPicker value={form.model} catalog={models} onChange={model => update({ model })} />
             <FieldLabel label="Accent color">
                 <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                     <input
@@ -1769,6 +1853,7 @@ const CharacterManager = ({ base, onChanged }: { base: string; onChanged: () => 
     const [progress, setProgress] = useState('');
     const [notice, setNotice] = useState<Notice | null>(null);
     const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+    const [models, setModels] = useState<ModelCatalog>(EMPTY_CATALOG);
     const fileInput = useRef<HTMLInputElement | null>(null);
 
     const load = useCallback(async () => {
@@ -1778,6 +1863,14 @@ const CharacterManager = ({ base, onChanged }: { base: string; onChanged: () => 
         setLoading(false);
     }, [base]);
     useEffect(() => { void load(); }, [load]);
+    useEffect(() => {
+        let alive = true;
+        void api(`${base}/models`).then(result => {
+            if (!alive) return;
+            if (result.ok) setModels(parseModelCatalog(result.body));
+        });
+        return () => { alive = false; };
+    }, [base]);
 
     const changed = async () => {
         await load();
@@ -1853,7 +1946,13 @@ const CharacterManager = ({ base, onChanged }: { base: string; onChanged: () => 
         for (const [index, entry] of entries.entries()) {
             const where = `Importing ${index + 1}/${entries.length}: ${entry.name}`;
             setProgress(`${where} — saving character…`);
-            const saved = await api(`${base}/agents`, { method: 'POST', body: entry.body });
+            let saved = await api(`${base}/agents`, { method: 'POST', body: entry.body });
+            if (!saved.ok && entry.body.model !== undefined && ['model_not_allowed', 'model_invalid'].includes(errorCode(saved))) {
+                // The pack's model is not available here: import the character on the default model instead of dropping it.
+                const { model: _model, ...withoutModel } = entry.body;
+                saved = await api(`${base}/agents`, { method: 'POST', body: withoutModel });
+                if (saved.ok) failures.push(`${entry.name}: model ${String(entry.body.model)} is not available here, so the default model is used.`);
+            }
             if (!saved.ok) {
                 failures.push(`${entry.name}: ${errorCopy(errorCode(saved))}`);
                 continue;
@@ -1882,6 +1981,7 @@ const CharacterManager = ({ base, onChanged }: { base: string; onChanged: () => 
                 base={base}
                 agent={editing === 'new' ? null : editing}
                 existingIds={items.map(item => item.id)}
+                models={models}
                 onCancel={() => setEditing(null)}
                 onSaved={text => {
                     setEditing(null);
@@ -1940,6 +2040,7 @@ const CharacterManager = ({ base, onChanged }: { base: string; onChanged: () => 
                                 <span style={{ width: 8, height: 8, borderRadius: '50%', background: item.accentColor }} />
                                 {item.displayName}
                                 <span style={{ fontSize: 11, fontWeight: 400, color: T.dim }}>{item.id}</span>
+                                <ModelBadge model={item.model} />
                             </div>
                             <div style={{ fontSize: 12, color: T.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.role || item.tagline || 'No role set'}</div>
                         </div>
@@ -2316,6 +2417,7 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                             <h1 style={{ margin: 0, fontSize: 19, fontWeight: 600 }}>{agent.displayName}</h1>
                             <StatusPill status={status} loading={loading} />
+                            <ModelBadge model={agent.model} />
                         </div>
                         <div style={{ fontSize: 13, color: T.muted, marginTop: 2 }}>{agent.role}</div>
                     </div>
