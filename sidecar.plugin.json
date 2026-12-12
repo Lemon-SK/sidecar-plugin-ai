@@ -2,7 +2,7 @@
   "id": "plugin.ai",
   "name": "Sidecar AI",
   "description": "Personal AI assistant workspace with multi-thread conversations, OpenRouter model selection, and one-click legacy thread import.",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "sidecarCompat": "^1.1.0",
   "defaultState": "disabled",
   "permissions": ["read", "write_personal", "manage_settings"],
