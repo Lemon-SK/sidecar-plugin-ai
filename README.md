@@ -1,122 +1,203 @@
-# Sidecar plugin — "Sidecar AI" (`plugin.ai`)
+# Sidecar plugin — "Sidecar AI" (`plugin.ai`) v2.0.0
 
-A standalone **SDK 1.1 runtime plugin**: no app rebuild, no restart, no registry entry. Install the folder and Sidecar
-bundles both halves itself.
+A standalone **SDK 1.2 runtime plugin** (`"sidecarCompat": "^1.2.0"`): no app rebuild, no restart, no registry entry.
+Install the folder and Sidecar bundles both halves itself.
 
-It turns your workspace into a personal AI assistant: **multi-thread conversations**, a **model picker** for OpenRouter
-models, a full transcript with user/assistant bubbles, and a one-click **import** of the conversations stored by the old
-built-in AI module. Since `v1.1.0` the plugin is **self-contained**: it stores its own OpenRouter API key in `ctx.secrets`
-and calls `https://openrouter.ai/api/v1/chat/completions` itself — no dependency on the host's settings bridge. The key is read
-server-side only and never reaches the browser.
+**No characters and no character artwork are bundled with this plugin.** It ships completely generic: with a fresh install
+you get one clean built-in **Assistant** (a sparkle badge, no images). Administrators then add as many characters as they
+like — each with its own name, prompt, colours and animated sprite strips — either by hand or by importing a portable
+`.json` character pack. Everything installed appears in the workspace, the floating overlay and the dashboard widget.
+
+- **Dynamic characters** stored in the plugin's own schema (`ai_agents`, `ai_agent_assets`): unlimited (up to 64) characters,
+  enable / disable / edit / delete / reorder, each with optional image slots (`avatar`, `portrait` and seven animated
+  state strips).
+- **Portable Import / Export** of characters and their images as a single `.json` file (format `sidecar-ai-characters` v1).
+- A **global floating overlay** (`extensions.overlays`, `ai-overlay`): the active character sits bottom-right on every page,
+  opens a compact chat panel, and shows what you are looking at (ticket, KB article, contacts, scratchpad). It hides itself
+  on `/p/plugin.ai`.
+- The **full workspace** at `/p/plugin.ai`: character rail, thread list with character badges, transcript with Markdown
+  (headings, lists, bold, inline code, fenced code with **Copy**), suggested prompts, a Tickets / KB / Contacts context
+  toggle, Send / Stop, legacy import and an administrator Settings dialog (**Backend & Models** and **Characters** tabs).
+- A **dashboard widget** (`ai-summary`) with the active character, backend status and recent conversations.
+- **Live backend integration**: the signed **`sidecar-ai` backend** (durable runs, streamed live into the bubble) with an
+  **OpenRouter direct** fallback when no backend is configured.
 
 | File | Purpose |
 | --- | --- |
-| `sidecar.plugin.json` | The declarative manifest: id, version, `sidecarCompat`, `permissions`, `storage`, `pages`, `apiRoutes` and the declarative `extensions` (`nav`, `dashboardWidgets`). It also DECLARES the `ai-threads-context` provider (implemented in `server.ts`). |
-| `index.tsx` | The CLIENT half, bundled to `dist/client.mjs` at install time: the full-screen workspace (`ai-home`) and the dashboard widget (`ai-summary`). Imports **only `react`** — icons are inline SVG. |
-| `server.ts` | The SERVER half, bundled to `dist/server.mjs`: the eight `apiRoutes` handlers plus the `ai-threads-context` AI context provider. Imports **only `zod`**. |
-| `migrations/0001_init.sql` | The plugin's schema, applied by the host inside the plugin's own private schema (`plg_ai_<hash>`) — unqualified names only. |
+| `sidecar.plugin.json` | Manifest: id, version `2.0.0`, `sidecarCompat`, `permissions`, `storage`, `pages`, `apiRoutes`, and `extensions` (`nav`, `dashboardWidgets`, `overlays`). Declares the `ai-threads-context` provider (implemented in `server.ts`). |
+| `index.tsx` | CLIENT half → `dist/client.mjs`: `AgentAvatar`, `AiOverlay`, `AiWorkspace`, `AiDashboardWidget`, the character manager. Imports **only `react`** (inline SVG icons; no images are imported or bundled; layout is inline styles because Tailwind does not scan plugin repos). |
+| `server.ts` | SERVER half → `dist/server.mjs`: the route handlers + the AI context provider. Imports **only `zod`**; SHA-256 / HMAC-SHA256 use global Web Crypto, HTTP uses global `fetch`. |
+| `migrations/0001_init.sql` | Threads and messages (unqualified names, applied inside the plugin's private schema). |
+| `migrations/0002_agents_and_runs.sql` | Additive and idempotent: `ai_threads.agent_id` (default `assistant`), `.active_run_id`, `.last_event_seq`, `ai_messages.agent_id`, and the `ai_agents`, `ai_agent_assets` and `ai_agent_asset_chunks` tables. |
+| `dist/assets/nav-icon.svg` | The sidebar icon — the only static asset. |
 
 ## Install
 
 1. Sign in as an administrator and open **Settings → Modules**.
-2. **Install Plugin → Local folder**, pointing at this directory. The manifest `id` identifies the plugin; the folder name
-   does not have to match it.
-3. Both halves are compiled (`index.tsx` → `dist/client.mjs`, `server.ts` → `dist/server.mjs`), `migrations/*.sql` is
-   validated, and the plugin is seeded **disabled**. Nothing executes at install time.
-4. Enable it in the plugin's lifecycle card. The tables are created by `0001_init.sql` the first time the plugin's database
-   is opened.
-5. Open **Sidecar AI** in the navigation, or go straight to `/p/plugin.ai`.
-6. Open **AI settings** on the page and save an OpenRouter API key (`https://openrouter.ai/keys`). The key is stored by
-   this plugin alone, in its own server-only `ctx.secrets` entry (`openrouter_api_key`) — it is independent of the key
-   used by the built-in AI module and never shared with it.
+2. **Install Plugin → Local folder**, pointing at this directory (or install it from a catalog). Both halves are compiled,
+   `migrations/*.sql` are validated and the plugin is seeded **disabled**. Nothing executes at install time. The install is
+   tiny: there are no character images in the package.
+3. Enable it in the plugin's lifecycle card. `0001_init.sql` and `0002_agents_and_runs.sql` run the first time the plugin's
+   database is opened. Upgrading from 1.x keeps every thread (a thread whose character no longer exists simply continues
+   with the built-in Assistant).
+4. Open **Sidecar AI** in the navigation (`/p/plugin.ai`) and, as an administrator, press **Settings** to configure a
+   backend (**Backend & Models**) and to add characters (**Characters**).
+
+## Characters
+
+### The built-in Assistant
+
+When `ai_agents` has no enabled rows (a fresh install, or every character disabled or deleted) the plugin uses one generic
+character: `id: assistant`, **Assistant**, role *General AI Assistant*, accent `#3b82f6`, greeting *How can I help today?*
+and the system prompt *You are a helpful, concise IT assistant.* It is drawn as an accent-coloured sparkle badge that pulses
+while thinking. It is never stored in the database and cannot be edited; add your own character to replace it.
+
+A thread remembers its `agent_id`. If that character is later deleted, or is `assistant`, the next turn resolves to the
+built-in Assistant (its name and prompt are looked up live from `ai_agents` on every turn).
+
+### Settings → Characters (administrators)
+
+- A list of installed characters with an animated preview, name, role, **Enabled** toggle, **Edit**, **Export** and
+  **Delete**, plus **Add Character**, **Import Pack (.json)** and **Export All (.json)**.
+- **Add / Edit** form: display name, ID (a lowercase slug, generated from the name on create), role, tagline, accent colour,
+  greeting, system prompt, suggested prompts (one per line, up to 8), description, sprite animation (`frames`, `fps`,
+  ping-pong states) and a file input per image slot. PNG, JPEG and WebP are accepted, up to **2.5 MiB per slot**.
+- Every image is uploaded in **≤ 96 KB base64 chunks**, so each HTTP request stays far below the host's 256 KiB JSON limit
+  even for large images.
+
+### Image slots and animation
+
+| Slot | Used for |
+| --- | --- |
+| `avatar` | Static face (message bubbles, lists) and the static fallback image |
+| `portrait` | Larger static art, used when there is no `avatar` |
+| `idle`, `thinking`, `working`, `success`, `warning`, `excited`, `offline` | Animated **strips**: one row of `frames` equally sized frames (for example 9 × 256 px = 2304 × 256) |
+
+`AgentAvatar` picks, in order: the strip for the current state (stepped with `background-position` at `spriteConfig.fps`;
+ping-pong playback for the states listed in `pingpongStates`; `offline` is a still, dimmed frame 0; `prefers-reduced-motion`
+holds frame 0) → the static `avatar` (or `portrait`) image → the `idle` strip → a generated monogram badge. An image that
+fails to load degrades to the badge. `sleepy` plays the `offline` strip.
+
+### Portable pack format (`.json`)
+
+```json
+{
+  "format": "sidecar-ai-characters",
+  "version": 1,
+  "characters": [
+    {
+      "id": "helper", "displayName": "Helper", "role": "…", "tagline": "…", "description": "…",
+      "accentColor": "#3b82f6", "greeting": "…", "systemPrompt": "…",
+      "suggestedPrompts": ["…"], "enabled": true, "sortOrder": 0,
+      "spriteConfig": { "frames": 9, "fps": 9, "pingpongStates": ["sleepy"] },
+      "assets": { "avatar": "data:image/png;base64,…", "idle": "data:image/png;base64,…" }
+    }
+  ]
+}
+```
+
+- **Import Pack** accepts that wrapper, a bare list, or a **single character object**. Characters are validated and
+  upserted one by one (`POST agents`), then every embedded image is uploaded in ≤ 96 KB chunks, with live progress
+  (*Importing 2/6: Name — uploading thinking strip…*). A pack of many megabytes imports without ever exceeding the request
+  limit, and a problem with one character or image is reported without aborting the rest.
+- **Export** (per character or **Export All**) reads each image back through `GET agents/:id/assets/:slot`, inlines it as
+  `data:<mime>;base64,…` and downloads `<id>.sidecar-agents.json` or `sidecar-ai-characters.json` in exactly this format, so
+  a pack exported from one Sidecar imports into another.
+
+## Backends
+
+The plugin picks its backend from its own server-only `ctx.secrets` (never from host settings, never sent to a browser):
+
+| Mode | Active when | Secrets |
+| --- | --- | --- |
+| `sidecar_ai` | base URL, key id **and** secret are all set | `sidecar_ai_base_url`, `sidecar_ai_key_id`, `sidecar_ai_secret`, optional `default_model` |
+| `openrouter` | no complete backend, but a key is set | `openrouter_api_key`, optional `default_model` |
+| `unconfigured` | neither | — (the avatar shows the dimmed `offline` pose when it has one) |
+
+**Sidecar AI backend.** The base URL must be `https://…` (`http://` only for loopback). Every request is signed:
+
+```
+X-Sidecar-Key-Id:    <keyId>
+X-Sidecar-Timestamp: <unix seconds>
+X-Sidecar-Signature: v1=<hex(HMAC-SHA256(secret, "<ts>\n<METHOD>\n<pathAndQuery>\n<sha256hex(body)>"))>
+```
+
+A message creates a **durable run** (`POST /v1/runs` with an `Idempotency-Key`; the character's name and system prompt,
+resolved from `ai_agents`, the recent history capped at 180,000 characters, and the optional context are in the strict v1
+payload). The thread remembers `active_run_id`; the browser then polls `GET /threads/:id/runs/:runId/poll?after=N`. Each poll
+shares a **10 s** total deadline across the live `GET /v1/runs/:runId/events?after=N` read and any completion replay
+(returning early once the stream goes quiet), so it stays safely under the host's 15 s plugin ceiling, and deltas appear
+live in the bubble. On `run.completed` the assistant message is persisted **exactly once** (the
+`UPDATE … WHERE active_run_id = $runId` is the idempotency gate) and the thread is freed; `run.failed` / `run.cancelled`
+just free it. Reopening a thread with a live run resumes streaming.
+
+**OpenRouter direct.** `openrouter_api_key` + model, with the selected character's system prompt and the optional context
+injected.
 
 ## Conversations
 
-- **New thread** creates a conversation with the selected model — `openai/gpt-4o-mini`, `anthropic/claude-3.5-sonnet`,
-  `google/gemini-2.5-flash`, or **any custom `vendor/model` id** accepted by OpenRouter.
-- The composer sends with `Enter` (`Shift+Enter` for a new line). Your message is stored first, then the recent transcript
-  (last 40 turns, bounded) is sent to the model, and the assistant reply is stored next to it.
-- The first message of an unnamed conversation names it from the prompt.
-- **Delete** removes the conversation; its messages cascade with it. The confirmation is inline, never a browser dialog.
-- If no key is configured (`ai_not_configured`) the page says so and keeps your stored message visible instead of
-  inventing a reply.
-- Completions are sent straight from this plugin's server half with the key from `ctx.secrets` — the browser never sees
-  the key, and no host settings bridge is involved.
+- Pick a character in the rail (or the overlay's strip, shown when more than one is installed); **New thread** starts a
+  conversation with it. Switching the character mid-thread starts a fresh draft; each thread keeps its own character
+  (badge in the list). New threads default to the first enabled character, else the built-in Assistant.
+- The composer sends with `Enter` (`Shift+Enter` for a new line); **Stop** cancels an active run
+  (`POST /threads/:id/runs/:runId/cancel`).
+- **Context** (Tickets / KB / Contacts toggles) and the overlay's **page pill** attach up to 12 read-only items from
+  `ctx.host.tickets` / `kb` / `contacts` (title, status, a short excerpt). They are data for the model, not instructions,
+  and are never stored.
+- The first message names an unnamed thread. **Delete** removes a thread (inline confirmation); messages cascade.
 
 ## Permissions and privacy
 
-`permissions: ["read", "write_personal", "manage_settings"]`. The manifest is review metadata (it is not a sandbox); the
-real gates are:
+| Permission | Used for |
+| --- | --- |
+| `read` | `GET status`, `agents`, `agents/:id/assets/:slot`, `threads`, `threads/:id`, `…/poll`; the overlay |
+| `write_personal` | creating / deleting threads, sending messages, cancelling runs, legacy import |
+| `manage_settings` | `GET` / `PUT config`; creating, updating and deleting characters; uploading and deleting images (administrators only — the handlers re-check the administrator level on top of the host's gate) |
 
-- every `apiRoutes` entry declares `requiresPermission` — `read` for the two GETs, `write_personal` for every conversation
-  write, `manage_settings` (administrator) for `config`;
-- every thread and message query/mutation is filtered by `ctx.actor.userId`, established by the host from the session
-  cookie, never from request input;
-- a thread owned by somebody else answers exactly like a missing one — `404 not_found`, never `403`;
-- messages are only ever written into a thread the actor owns (`WHERE EXISTS` guard and a `user_id` join on import);
-- the OpenRouter key is OWNED by this plugin: it lives in the plugin's own `ctx.secrets` scope (key
-  `openrouter_api_key`), which the host keeps server-only. `GET config` returns only `{ hasApiKey }`; `PUT config` saves
-  (`secrets.set`) or clears (`secrets.delete`). The key is never echoed, logged or sent to the page, and it is never read
-  from the host's settings bridge.
+- Every thread, message and run is filtered by the host-established `actor.userId`. Another user's thread answers exactly
+  like a missing one (`404 not_found`).
+- `GET config` / `PUT config` return only `backendMode`, `hasSidecarAiSecret`, `hasOpenRouterKey`, `sidecarAiBaseUrl`,
+  `sidecarAiKeyId` and `model` — **never a secret value**. Failures answer a fixed `{ error: '<code>' }`.
+- Character system prompts are returned by `GET agents` to administrators only.
+- Uploaded images must start with real **PNG, JPEG or WebP** magic bytes that match the declared type; SVG, HTML and every
+  other payload are rejected (`415 unsupported_media_type`), and each slot is capped at 2.5 MiB decoded (`413`). Images are
+  served only with a raster `content-type` (`image/png`, `image/jpeg`, `image/webp`).
 
 ## HTTP API — `/api/p/plugin.ai/...`
 
-| Route | Method | Permission | Purpose |
-| --- | --- | --- | --- |
-| `threads` | GET | `read` | The caller's conversations, most recently active first (`{ items }`). |
-| `threads` | POST | `write_personal` | `{ title?, model? }` → `201 { item }`. Default title `New conversation`, default model `openai/gpt-4o-mini`. |
-| `threads/:id` | GET | `read` | `{ item, messages }` — ownership-checked, messages oldest first. |
-| `threads/:id` | DELETE | `write_personal` | Deletes an owned conversation (messages cascade). |
-| `threads/:id/messages` | POST | `write_personal` | `{ content }` → `201 { userMessage, assistantMessage, thread }`. On a model failure: `{ error, userMessage }`. |
-| `import-legacy` | POST | `write_personal` | One-time copy of the host's legacy AI conversations → `{ importedThreads, importedMessages }`. |
-| `config` | GET | `manage_settings` | `{ hasApiKey }` — never the key itself. |
-| `config` | PUT | `manage_settings` | `{ apiKey }` (16–256 printable characters, no whitespace) → `{ hasApiKey }`; `{ apiKey: '' \| null }` or `{ clearApiKey: true }` deletes the stored key. |
-
-Failures answer a fixed `{ error: '<code>' }` (`invalid_request`, `not_found`, `unavailable`, `forbidden`,
-`unauthenticated`, `legacy_unavailable`, `ai_not_configured`, `ai_upstream_error`, `ai_empty_response`, `ai_unavailable`)
-— never driver text, SQL, row dumps or secrets. `POST threads/:id/messages` answers
-`503 { error: 'ai_not_configured', message }` (with the stored `userMessage`) when no key is configured — nothing is sent
-upstream in that case.
-
-## Importing legacy conversations
-
-`import-legacy` calls `ctx.host.legacy.readAi()`, which the host has already scoped to `ctx.actor.userId` (read-only: it
-never modifies the host's own tables). The export is normalised and written in batches:
-
-- ids are kept, so the operation is **idempotent** (`ON CONFLICT (id) DO NOTHING`) and never overwrites a row you edited;
-- every imported thread gets the default model — the legacy schema stores an agent, not a model;
-- only `user` and `assistant` messages are imported: legacy `system` rows are the old delegation plumbing, not
-  conversation turns;
-- messages whose thread was not imported (or whose content is empty) are skipped, and the message insert joins on
-  `user_id`, so a row can never be attached to another user's thread;
-- bounded to 500 threads and 5000 messages, in batches of 100 rows per statement.
-
-Run it more than once — the second run imports nothing and says so.
-
-## AI context
-
-`server.ts` exports `aiContextProviders` with `ai-threads-context` (declared in `extensionPoints.aiContextProviders`). It
-returns a bounded projection — the count and up to 15 recent thread titles (id, title, model, updated) — for the
-host-established actor only, and degrades to `{ available: false, reason }` on any failure. A disabled plugin executes zero
-provider code.
+| Route | Permission | Notes |
+| --- | --- | --- |
+| `GET status` | `read` | `{ mode, backend: { ready, defaultModel, allowedModels } \| null, openrouter, agents[], defaultAgent }` — `agents` is the live roster of enabled characters (the built-in Assistant when there are none) |
+| `GET agents` | `read` | `{ items[], usingFallback, fallback }`, ordered `sort_order ASC, created_at ASC`; each item has `availableAssets: string[]` and `assetsUpdatedAt` (never image bytes); `systemPrompt` for administrators only |
+| `POST agents` | `manage_settings` | create or upsert one character: `id` (`/^[a-z0-9][a-z0-9_-]{0,47}$/`), `displayName`, and optional `role`, `tagline`, `description`, `accentColor`, `greeting`, `systemPrompt`, `suggestedPrompts`, `spriteConfig`, `enabled`, `sortOrder` |
+| `PUT agents/:id` · `DELETE agents/:id` | `manage_settings` | partial update · delete (cascades images and pending chunks) |
+| `GET agents/:id/assets/:slot` | `read` | the raw image bytes, `content-type: image/png \| image/jpeg \| image/webp` |
+| `PUT agents/:id/assets/:slot` | `manage_settings` | `{ mimeType, data }` or chunked `{ uploadId, mimeType, chunkIndex, totalChunks, data }` (each chunk ≤ 150,000 base64 characters; the client sends 96 KB). Answers `202 { complete: false }` until every chunk `0..totalChunks-1` is present, then validates, stores and answers `200 { complete: true, assetsUpdatedAt }` |
+| `DELETE agents/:id/assets/:slot` | `manage_settings` | removes one image slot |
+| `GET threads` · `POST threads` | `read` · `write_personal` | `POST` accepts `{ title?, model?, agentId? }` |
+| `GET threads/:id` · `DELETE threads/:id` | `read` · `write_personal` | thread + transcript |
+| `POST threads/:id/messages` | `write_personal` | `{ content, agentId?, includeContext?, pageContext?: { surface, recordId } }` → `{ mode: 'async_run', userMessage, runId, thread }` (backend) or `{ mode: 'sync', userMessage, assistantMessage, thread }` (OpenRouter); `409 run_in_progress` while a run is active |
+| `GET threads/:id/runs/:runId/poll?after=N` | `read` | `{ events, lastSeq, done, status, assistantMessage? }` |
+| `POST threads/:id/runs/:runId/cancel` | `write_personal` | `{ cancelled, thread }` |
+| `POST import-legacy` | `write_personal` | one-time, idempotent copy of the old built-in AI conversations (`ON CONFLICT DO NOTHING`) |
+| `GET config` · `PUT config` | `manage_settings` | secret-free snapshot; `PUT` takes `sidecarAiBaseUrl`, `sidecarAiKeyId`, `sidecarAiSecret`, `openrouterApiKey` (or `apiKey`), `model`, `clearSidecarAi`, `clearApiKey`; `''` / `null` clears a value |
 
 ## Data model (plugin's own schema)
 
-```sql
-ai_threads  (id text pk, user_id text, title, model, status, created_at, updated_at)
-ai_messages (id text pk, thread_id → ai_threads(id) on delete cascade, role, content, created_at)
+- `ai_threads(id, user_id, title, model, status, created_at, updated_at, agent_id DEFAULT 'assistant', active_run_id, last_event_seq, active_run_idempotency_key)`
+- `ai_messages(id, thread_id → ai_threads ON DELETE CASCADE, role, content, created_at, agent_id, run_id)`
+- `ai_agents(id, display_name, role, tagline, description, accent_color, greeting, system_prompt, suggested_prompts JSONB, sprite_config JSONB, enabled, sort_order, created_at, updated_at)`
+- `ai_agent_assets(agent_id → ai_agents ON DELETE CASCADE, slot, mime_type, data_base64, updated_at)` — one image per slot
+- `ai_agent_asset_chunks(agent_id → ai_agents ON DELETE CASCADE, slot, upload_id, chunk_index, total_chunks, mime_type, chunk_data, created_at)` — temporary parking for chunked uploads (deleted on completion; abandoned uploads expire after an hour)
 
-ai_threads_user_updated_idx  (user_id, updated_at desc)
-ai_messages_thread_created_idx (thread_id, created_at)
+## AI context
+
+The `ai-threads-context` provider exposes a count and up to 15 recent thread titles of the caller's own conversations.
+
+## Development checks
+
 ```
-
-No foreign key points outside the plugin's schema, and no migration uses a schema prefix, `CREATE EXTENSION` or a
-reference to `app_users`.
-
-## UI surfaces
-
-- **Page** `ai-home` at `/p/plugin.ai`: thread sidebar with model picker, transcript, composer, inline delete, legacy
-  import, and the collapsible administrator **AI settings** panel.
-- **Nav item** `ai-nav` — "Sidecar AI".
-- **Dashboard widget** `ai-summary` (`main`, span 1, `read`): conversation count, the four most recent titles, and a link
-  to the page.
+tsc --strict --noEmit   # index.tsx and server.ts
+esbuild index.tsx --bundle --format=esm --jsx=automatic --external:react --external:react/jsx-runtime
+esbuild server.ts --bundle --format=esm --platform=neutral --external:zod
+```

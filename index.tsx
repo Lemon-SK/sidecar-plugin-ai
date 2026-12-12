@@ -1,22 +1,284 @@
 /**
- * "Sidecar AI" — CLIENT HALF (`index.tsx`) of a standalone SDK 1.1 runtime plugin.
+ * "Sidecar AI" 2.0 — CLIENT HALF (`index.tsx`) of a standalone SDK 1.2 runtime plugin.
  *
  * Bundled to `dist/client.mjs` at install time and imported in the browser from
  * `/api/plugins/plugin.ai/assets/client.mjs`. The installer rewrites `react` and `react/jsx-runtime` to shims, so these
- * components share the host's single React instance — but the bundle may import ONLY `react` and its own relative files:
- * no app modules, no `node:*`, no npm packages (so no icon library — every icon below is inline SVG).
+ * components share the host's single React instance — but the bundle may import ONLY `react`: no app modules, no
+ * `node:*`, no npm packages, no CSS and no image imports (so every icon is inline SVG). NO character art or personal
+ * character is bundled: characters are installed at runtime by an administrator and their images are served by this
+ * plugin's own `GET agents/:id/assets/:slot` route; with none installed a generic "Assistant" sparkle badge is shown.
  *
- * Two contributions:
- *  - `pages`: the full-screen Sidecar AI workspace mounted at `/p/plugin.ai` (`{ subpath, apiBase }`);
- *  - `dashboardWidgets`: a compact "recent conversations" card on the dashboard.
+ * Three contributions:
+ *  - `overlays`: the global floating companion (`ai-overlay`), mounted once by the host for every signed-in user;
+ *  - `pages`: the full workspace at `/p/plugin.ai`;
+ *  - `dashboardWidgets`: a compact "recent conversations" card.
+ *
+ * Tailwind v4 does not scan this repository, so layout and colours are inline styles; only the host's own `app-*`
+ * component classes (`app-panel`, `app-primary-button`, `app-secondary-button`, `app-danger-button`) are reused.
  *
  * Every data call is a same-origin `fetch` against `/api/p/plugin.ai/...` — this plugin's own `server.ts`, behind the
- * host's permission gate. The OpenRouter key never reaches this file: completions run server-side through the host.
+ * host's permission gate. No key or signing secret ever reaches this file.
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 
 /* -------------------------------------------------------------------------- */
-/* Shapes                                                                     */
+/* Characters (dynamic: stored by the plugin server, none are bundled)        */
+/* -------------------------------------------------------------------------- */
+
+type AgentId = string;
+type AvatarState = 'idle' | 'thinking' | 'working' | 'success' | 'warning' | 'excited' | 'sleepy' | 'offline';
+
+type SpriteConfig = { frames: number; fps: number; pingpongStates: string[] };
+
+/** One installed character as `GET agents` returns it (`systemPrompt` only for administrators). */
+type AgentInfo = {
+    id: AgentId;
+    displayName: string;
+    role: string;
+    tagline: string;
+    description: string;
+    accentColor: string;
+    greeting: string;
+    suggestedPrompts: string[];
+    spriteConfig: SpriteConfig;
+    enabled: boolean;
+    sortOrder: number;
+    availableAssets: string[];
+    assetsUpdatedAt: string | null;
+    systemPrompt?: string;
+};
+
+const FALLBACK_ID = 'assistant';
+const DEFAULT_SPRITE: SpriteConfig = { frames: 9, fps: 9, pingpongStates: ['sleepy'] };
+
+/** The one generic character shown when no custom character is installed: a sparkle badge, no artwork. */
+const FALLBACK_AGENT: AgentInfo = {
+    id: FALLBACK_ID,
+    displayName: 'Assistant',
+    role: 'General AI Assistant',
+    tagline: 'Ready to help with tickets, docs, and daily IT work',
+    description: '',
+    accentColor: '#3b82f6',
+    greeting: 'How can I help today?',
+    suggestedPrompts: ['Summarize an issue and suggest next steps', 'Draft a troubleshooting checklist', 'Help me write a clear status update'],
+    spriteConfig: DEFAULT_SPRITE,
+    enabled: true,
+    sortOrder: 0,
+    availableAssets: [],
+    assetsUpdatedAt: null,
+    systemPrompt: 'You are a helpful, concise IT assistant.',
+};
+
+const AGENT_SLUG = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
+const ASSET_SLOTS = ['avatar', 'portrait', 'idle', 'thinking', 'working', 'success', 'warning', 'excited', 'offline'] as const;
+type AssetSlot = (typeof ASSET_SLOTS)[number];
+const STRIP_SLOTS: readonly string[] = ['idle', 'thinking', 'working', 'success', 'warning', 'excited', 'offline'];
+const SPRITE_STATES: readonly string[] = ['idle', 'thinking', 'working', 'success', 'warning', 'excited', 'sleepy', 'offline'];
+
+const agentIdOf = (value: unknown): AgentId => (typeof value === 'string' && AGENT_SLUG.test(value) ? value : FALLBACK_ID);
+
+const parseAgent = (value: unknown): AgentInfo | null => {
+    if (!isRecord(value) || typeof value.id !== 'string' || !AGENT_SLUG.test(value.id)) return null;
+    const sprite = isRecord(value.spriteConfig) ? value.spriteConfig : {};
+    const frames = Number(sprite.frames);
+    const fps = Number(sprite.fps);
+    const strings = (input: unknown): string[] => (Array.isArray(input) ? input.filter((item): item is string => typeof item === 'string') : []);
+    return {
+        id: value.id,
+        displayName: str(value.displayName).trim() || value.id,
+        role: str(value.role),
+        tagline: str(value.tagline),
+        description: str(value.description),
+        accentColor: typeof value.accentColor === 'string' && HEX_COLOR.test(value.accentColor) ? value.accentColor : FALLBACK_AGENT.accentColor,
+        greeting: str(value.greeting),
+        suggestedPrompts: strings(value.suggestedPrompts),
+        spriteConfig: {
+            frames: Number.isInteger(frames) && frames >= 1 && frames <= 64 ? frames : DEFAULT_SPRITE.frames,
+            fps: Number.isFinite(fps) && fps >= 1 && fps <= 60 ? fps : DEFAULT_SPRITE.fps,
+            pingpongStates: Array.isArray(sprite.pingpongStates) ? strings(sprite.pingpongStates) : DEFAULT_SPRITE.pingpongStates,
+        },
+        enabled: value.enabled !== false,
+        sortOrder: Number.isFinite(Number(value.sortOrder)) ? Number(value.sortOrder) : 0,
+        availableAssets: strings(value.availableAssets).filter(slot => (ASSET_SLOTS as readonly string[]).includes(slot)),
+        assetsUpdatedAt: typeof value.assetsUpdatedAt === 'string' ? value.assetsUpdatedAt : null,
+        ...(typeof value.systemPrompt === 'string' ? { systemPrompt: value.systemPrompt } : {}),
+    };
+};
+
+const parseAgentList = (body: unknown): AgentInfo[] =>
+    isRecord(body) && Array.isArray(body.items) ? body.items.map(parseAgent).filter((item): item is AgentInfo => item !== null) : [];
+
+/** The enabled characters in display order, or the single generic assistant when none is installed. */
+const rosterOf = (all: readonly AgentInfo[]): AgentInfo[] => {
+    const enabled = all.filter(item => item.enabled);
+    return enabled.length > 0 ? enabled : [FALLBACK_AGENT];
+};
+
+/** The character to show for an id: the roster first, then any installed one, else the generic assistant (like the server). */
+const pickAgent = (roster: readonly AgentInfo[], all: readonly AgentInfo[], id: unknown): AgentInfo =>
+    roster.find(item => item.id === id) ?? all.find(item => item.id === id) ?? FALLBACK_AGENT;
+
+/** What the UI should preselect: the remembered character if it still exists, else the first of the roster. */
+const activeAgent = (roster: readonly AgentInfo[], id: unknown): AgentInfo => roster.find(item => item.id === id) ?? roster[0] ?? FALLBACK_AGENT;
+
+/* -------------------------------------------------------------------------- */
+/* Animated avatar (sprite strips, static avatar, or a generated monogram)    */
+/* -------------------------------------------------------------------------- */
+
+const DEFAULT_API_BASE = '/api/p/plugin.ai';
+const PAGE_HREF = '/p/plugin.ai';
+const enc = encodeURIComponent;
+
+const assetUrl = (agent: AgentInfo, slot: string): string =>
+    `/api/p/plugin.ai/agents/${enc(agent.id)}/assets/${slot}?v=${enc(agent.assetsUpdatedAt ?? '')}`;
+
+/** `sleepy` has no strip of its own: it plays the `offline` strip. */
+const stripSlot = (state: AvatarState): string => (state === 'sleepy' ? 'offline' : state);
+
+const sequenceFor = (frames: number, pingPong: boolean): number[] => {
+    const forward = Array.from({ length: frames }, (_, index) => index);
+    // 0..n-1 then n-2..1: the loop restarts on 0 without repeating either end frame.
+    return pingPong && frames > 2 ? [...forward, ...forward.slice(1, -1).reverse()] : forward;
+};
+
+const useReducedMotion = (): boolean => {
+    const [reduced, setReduced] = useState(() =>
+        typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+            && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    useEffect(() => {
+        if (typeof window.matchMedia !== 'function') return undefined;
+        const query = window.matchMedia('(prefers-reduced-motion: reduce)');
+        const update = () => setReduced(query.matches);
+        query.addEventListener?.('change', update);
+        return () => query.removeEventListener?.('change', update);
+    }, []);
+    return reduced;
+};
+
+const SPARKLE_PATH = 'M12 2.5l1.9 5.6 5.6 1.9-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.9L12 2.5zM18.5 15l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2z';
+
+const monogramOf = (name: string): string => {
+    const words = name.trim().split(/\s+/).filter(Boolean);
+    const letters = words.length > 1 ? `${words[0][0]}${words[1][0]}` : (words[0] ?? '?').slice(0, 2);
+    return letters.toUpperCase();
+};
+
+/** A crisp accent-coloured badge for a character without images (a sparkle for the built-in generic assistant). */
+const Monogram = ({ agent, size, pulse, style, label }: { agent: AgentInfo; size: number; pulse: boolean; style?: CSSProperties; label: string }) => (
+    <div
+        role="img"
+        aria-label={label}
+        className={pulse ? 'sai-pulse' : undefined}
+        style={{
+            width: size, height: size, flexShrink: 0, borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center',
+            background: `radial-gradient(circle at 30% 25%, ${agent.accentColor}, ${agent.accentColor}b3)`, color: '#fff', fontWeight: 700,
+            fontSize: Math.max(10, Math.round(size * 0.38)), letterSpacing: '.02em', boxShadow: `0 0 0 2px ${agent.accentColor}55`, userSelect: 'none', ...style,
+        }}
+    >
+        {agent.id === FALLBACK_ID && agent.availableAssets.length === 0
+            ? <svg width={Math.round(size * 0.56)} height={Math.round(size * 0.56)} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d={SPARKLE_PATH} /></svg>
+            : monogramOf(agent.displayName)}
+    </div>
+);
+
+type AvatarProps = { agent: AgentInfo; state?: AvatarState; size?: number; label?: string; style?: CSSProperties };
+
+/**
+ * One character, three ways. A character with a strip for the current state plays it (a single row of `frames` cells shown
+ * through a `frames*100% 100%` background, stepped at `fps`; `prefers-reduced-motion` holds frame 0; `offline` is a still,
+ * dimmed frame 0). Otherwise a static `avatar` (or `portrait`) image is shown. A character with no images at all, like the
+ * built-in generic Assistant, gets an accent-coloured monogram / sparkle badge that pulses while thinking or working.
+ * Any image that fails to load degrades to the badge.
+ */
+export const AgentAvatar = ({ agent, state = 'idle', size = 64, label, style }: AvatarProps) => {
+    const reduced = useReducedMotion();
+    const [tick, setTick] = useState(0);
+    const [broken, setBroken] = useState(false);
+    const assets = agent.availableAssets;
+    const slot = stripSlot(state);
+    const stripAvailable = STRIP_SLOTS.includes(slot) && assets.includes(slot);
+    const staticSlot = assets.includes('avatar') ? 'avatar' : assets.includes('portrait') ? 'portrait' : null;
+    const mode: 'strip' | 'image' | 'badge' = broken
+        ? 'badge'
+        : stripAvailable ? 'strip' : staticSlot ? 'image' : assets.includes('idle') ? 'strip' : 'badge';
+    const activeSlot = mode === 'strip' ? (stripAvailable ? slot : 'idle') : mode === 'image' ? staticSlot! : '';
+    const url = mode === 'badge' ? '' : assetUrl(agent, activeSlot);
+    const { frames, fps, pingpongStates } = agent.spriteConfig;
+    const still = state === 'offline' || reduced;
+    const sequence = useMemo(
+        () => sequenceFor(Math.max(1, frames), pingpongStates.includes(state)),
+        [frames, pingpongStates, state],
+    );
+
+    useEffect(() => {
+        setTick(0);
+        setBroken(false);
+        if (!url) return undefined;
+        const probe = new Image();
+        probe.onerror = () => setBroken(true);
+        probe.src = url;
+        return () => { probe.onerror = null; };
+    }, [url]);
+
+    useEffect(() => {
+        if (mode !== 'strip' || still || frames < 2) return undefined;
+        const timer = window.setInterval(() => setTick(value => value + 1), Math.max(16, Math.round(1000 / fps)));
+        return () => window.clearInterval(timer);
+    }, [mode, still, frames, fps, url]);
+
+    const name = label ?? `${agent.displayName}, ${state}`;
+    const dim: CSSProperties = state === 'offline' ? { opacity: 0.5, filter: 'grayscale(0.85)' } : {};
+
+    if (mode === 'badge') {
+        return <Monogram agent={agent} size={size} label={name} pulse={(state === 'thinking' || state === 'working') && !reduced} style={{ ...dim, ...style }} />;
+    }
+    if (mode === 'image') {
+        return (
+            <img
+                src={url}
+                alt={name}
+                width={size}
+                height={size}
+                style={{ width: size, height: size, flexShrink: 0, objectFit: 'contain', ...dim, ...style }}
+            />
+        );
+    }
+    const frame = still ? 0 : sequence[tick % sequence.length];
+    return (
+        <div
+            role="img"
+            aria-label={name}
+            style={{
+                width: size, height: size, flexShrink: 0, backgroundRepeat: 'no-repeat', backgroundImage: `url("${url}")`,
+                backgroundSize: `${Math.max(1, frames) * 100}% 100%`, backgroundPosition: `${frames > 1 ? (frame / (frames - 1)) * 100 : 0}% 0`, ...dim, ...style,
+            }}
+        />
+    );
+};
+
+/** A static face (no animation): cheap enough for every message bubble and list row. */
+const AgentFace = ({ agent, size = 28 }: { agent: AgentInfo; size?: number }) => {
+    const [broken, setBroken] = useState(false);
+    const slot = agent.availableAssets.includes('avatar') ? 'avatar' : agent.availableAssets.includes('portrait') ? 'portrait' : null;
+    useEffect(() => setBroken(false), [agent.id, agent.assetsUpdatedAt]);
+    if (!slot || broken) return <Monogram agent={agent} size={size} pulse={false} label={agent.displayName} style={{ border: `2px solid ${agent.accentColor}`, boxShadow: 'none' }} />;
+    return (
+        <img
+            src={assetUrl(agent, slot)}
+            alt=""
+            aria-hidden="true"
+            width={size}
+            height={size}
+            onError={() => setBroken(true)}
+            style={{ width: size, height: size, flexShrink: 0, borderRadius: '50%', objectFit: 'cover', border: `2px solid ${agent.accentColor}` }}
+        />
+    );
+};
+
+/* -------------------------------------------------------------------------- */
+/* Shapes, API helpers and copy                                               */
 /* -------------------------------------------------------------------------- */
 
 type Thread = {
@@ -24,6 +286,9 @@ type Thread = {
     title: string;
     model: string;
     status: 'active' | 'archived';
+    agent_id: AgentId;
+    active_run_id: string | null;
+    last_event_seq: number;
     created_at: string;
     updated_at: string;
 };
@@ -33,60 +298,91 @@ type Message = {
     thread_id: string;
     role: 'user' | 'assistant';
     content: string;
+    agent_id: AgentId | null;
     created_at: string;
-    /** A local echo shown while the server round-trip is in flight. */
     local?: boolean;
 };
 
-/** Both host-supplied props are optional so a hand-mounted component still works in a standalone bundle. */
-type PageProps = { subpath?: string; apiBase?: string };
-type WidgetProps = { accountDisplayName?: string };
+type Mode = 'sidecar_ai' | 'openrouter' | 'unconfigured';
+type Status = {
+    mode: Mode;
+    backend: { ready: boolean; defaultModel: string | null; allowedModels: string[] } | null;
+    openrouter: { configured: boolean; model: string };
+};
 
-const DEFAULT_API_BASE = '/api/p/plugin.ai';
-const PAGE_HREF = '/p/plugin.ai';
-const DEFAULT_MODEL = 'openai/gpt-4o-mini';
-const MAX_PROMPT = 16_000;
-/** Same shape the server accepts: `vendor/model`, optionally with further path segments or a `:tag`. */
-const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
-
-const CUSTOM_MODEL = '__custom__';
-
-const MODEL_PRESETS: readonly { id: string; label: string }[] = [
-    { id: 'openai/gpt-4o-mini', label: 'OpenAI · GPT-4o mini' },
-    { id: 'anthropic/claude-3.5-sonnet', label: 'Anthropic · Claude 3.5 Sonnet' },
-    { id: 'google/gemini-2.5-flash', label: 'Google · Gemini 2.5 Flash' },
-];
-
-const modelLabel = (model: string): string =>
-    MODEL_PRESETS.find(option => option.id === model)?.label ?? model;
-
-/* -------------------------------------------------------------------------- */
-/* API helpers                                                                */
-/* -------------------------------------------------------------------------- */
+type ConfigView = {
+    backendMode: Mode;
+    hasSidecarAiSecret: boolean;
+    hasOpenRouterKey: boolean;
+    sidecarAiBaseUrl: string | null;
+    sidecarAiKeyId: string | null;
+    model: string | null;
+};
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
     typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** Same-origin JSON call with `credentials: 'same-origin'`; the session cookie is what authorises the request. */
-const call = async (url: string, init?: RequestInit): Promise<unknown> => {
-    const response = await fetch(url, {
-        ...init,
-        credentials: 'same-origin',
-        cache: 'no-store',
-        headers: { accept: 'application/json', ...(init?.body ? { 'content-type': 'application/json' } : {}), ...init?.headers },
-    });
-    return response.json().catch(() => null) as Promise<unknown>;
+const safeBase = (apiBase: unknown): string =>
+    typeof apiBase === 'string' && apiBase.startsWith('/api/p/') ? apiBase.replace(/\/+$/, '') : DEFAULT_API_BASE;
+
+type ApiResult = { ok: boolean; status: number; body: unknown };
+
+/** Same-origin JSON call; the session cookie is what authorises the request. Never throws. */
+const api = async (url: string, init?: { method?: string; body?: unknown; signal?: AbortSignal }): Promise<ApiResult> => {
+    try {
+        const response = await fetch(url, {
+            method: init?.method ?? 'GET',
+            ...(init?.signal ? { signal: init.signal } : {}),
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: { accept: 'application/json', ...(init?.body !== undefined ? { 'content-type': 'application/json' } : {}) },
+            ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+        });
+        const body: unknown = await response.json().catch(() => null);
+        return { ok: response.ok, status: response.status, body };
+    } catch {
+        return { ok: false, status: 0, body: null };
+    }
 };
+
+const errorCode = (result: ApiResult): string =>
+    isRecord(result.body) && typeof result.body.error === 'string' ? result.body.error : result.status === 0 ? 'unavailable' : 'unavailable';
+
+const ERROR_COPY: Record<string, string> = {
+    unavailable: 'Sidecar AI is unavailable right now. Try again in a moment.',
+    unauthenticated: 'Sign in again to use Sidecar AI.',
+    forbidden: 'Only an administrator can change these settings.',
+    invalid_request: 'That request was not valid. Check the values and try again.',
+    not_found: 'That item no longer exists.',
+    ai_not_configured: 'Sidecar AI is not configured yet. An administrator can add a backend or an OpenRouter key in Settings.',
+    ai_upstream_error: 'The AI provider did not answer. Try again.',
+    ai_empty_response: 'The AI returned an empty answer. Try again.',
+    backend_auth_failed: 'The Sidecar AI backend rejected this plugin’s credentials.',
+    rate_limited: 'Too many requests. Wait a moment and retry.',
+    run_in_progress: 'A reply is still being written for this conversation.',
+    ai_run_failed: 'The run failed. Try sending your message again.',
+    run_not_found: 'The run was lost. Send your message again.',
+    legacy_unavailable: 'Legacy conversations could not be read.',
+    unsupported_media_type: 'Only PNG, JPEG or WebP images are accepted.',
+    payload_too_large: 'That image is larger than 2.5 MB.',
+    limit_reached: 'The maximum number of characters is installed.',
+};
+const errorCopy = (code: string): string => ERROR_COPY[code] ?? 'The request failed. Try again.';
+
+const str = (value: unknown, fallback = ''): string => (typeof value === 'string' ? value : fallback);
 
 const parseThread = (value: unknown): Thread | null => {
     if (!isRecord(value) || typeof value.id !== 'string' || value.id.length === 0) return null;
     return {
         id: value.id,
-        title: typeof value.title === 'string' && value.title.trim().length > 0 ? value.title : 'New conversation',
-        model: typeof value.model === 'string' && value.model.length > 0 ? value.model : DEFAULT_MODEL,
+        title: str(value.title).trim() || 'New conversation',
+        model: str(value.model),
         status: value.status === 'archived' ? 'archived' : 'active',
-        created_at: typeof value.created_at === 'string' ? value.created_at : '',
-        updated_at: typeof value.updated_at === 'string' ? value.updated_at : '',
+        agent_id: agentIdOf(value.agent_id),
+        active_run_id: typeof value.active_run_id === 'string' && value.active_run_id.length > 0 ? value.active_run_id : null,
+        last_event_seq: Number.isFinite(Number(value.last_event_seq)) ? Number(value.last_event_seq) : 0,
+        created_at: str(value.created_at),
+        updated_at: str(value.updated_at),
     };
 };
 
@@ -96,965 +392,2056 @@ const parseMessage = (value: unknown): Message | null => {
     if (!role) return null;
     return {
         id: value.id,
-        thread_id: typeof value.thread_id === 'string' ? value.thread_id : '',
+        thread_id: str(value.thread_id),
         role,
         content: value.content,
-        created_at: typeof value.created_at === 'string' ? value.created_at : '',
+        agent_id: typeof value.agent_id === 'string' ? agentIdOf(value.agent_id) : null,
+        created_at: str(value.created_at),
     };
 };
 
-const parseThreads = (body: unknown): { items: Thread[]; error: string | null } => {
-    if (!isRecord(body)) return { items: [], error: 'unavailable' };
-    const error = typeof body.error === 'string' ? body.error : null;
-    const items = Array.isArray(body.items)
-        ? body.items.map(parseThread).filter((item): item is Thread => item !== null)
-        : [];
-    return { items, error };
+const parseThreadList = (body: unknown): Thread[] =>
+    isRecord(body) && Array.isArray(body.items) ? body.items.map(parseThread).filter((item): item is Thread => item !== null) : [];
+
+const parseStatus = (body: unknown): Status | null => {
+    if (!isRecord(body)) return null;
+    const mode: Mode = body.mode === 'sidecar_ai' || body.mode === 'openrouter' ? body.mode : 'unconfigured';
+    const backend = isRecord(body.backend)
+        ? {
+            ready: body.backend.ready === true,
+            defaultModel: typeof body.backend.defaultModel === 'string' ? body.backend.defaultModel : null,
+            allowedModels: Array.isArray(body.backend.allowedModels) ? body.backend.allowedModels.filter((item): item is string => typeof item === 'string') : [],
+        }
+        : null;
+    const openrouter = isRecord(body.openrouter)
+        ? { configured: body.openrouter.configured === true, model: str(body.openrouter.model) }
+        : { configured: false, model: '' };
+    return { mode, backend, openrouter };
 };
 
-const parseDetail = (body: unknown): { thread: Thread | null; messages: Message[]; error: string | null } => {
-    if (!isRecord(body)) return { thread: null, messages: [], error: 'unavailable' };
-    const error = typeof body.error === 'string' ? body.error : null;
-    const thread = parseThread(body.item);
-    const messages = Array.isArray(body.messages)
-        ? body.messages.map(parseMessage).filter((item): item is Message => item !== null)
-        : [];
-    return { thread, messages, error: error ?? (thread ? null : 'unavailable') };
+const parseConfig = (body: unknown): ConfigView | null => {
+    if (!isRecord(body) || typeof body.backendMode !== 'string') return null;
+    return {
+        backendMode: body.backendMode === 'sidecar_ai' || body.backendMode === 'openrouter' ? body.backendMode : 'unconfigured',
+        hasSidecarAiSecret: body.hasSidecarAiSecret === true,
+        hasOpenRouterKey: body.hasOpenRouterKey === true,
+        sidecarAiBaseUrl: typeof body.sidecarAiBaseUrl === 'string' ? body.sidecarAiBaseUrl : null,
+        sidecarAiKeyId: typeof body.sidecarAiKeyId === 'string' ? body.sidecarAiKeyId : null,
+        model: typeof body.model === 'string' ? body.model : null,
+    };
 };
 
-const numberOr = (value: unknown, fallback: number): number =>
-    typeof value === 'number' && Number.isFinite(value) ? value : fallback;
-
-const ERROR_COPY: Readonly<Record<string, string>> = Object.freeze({
-    unavailable: 'The Sidecar AI database is unavailable right now.',
-    invalid_request: 'That request was rejected. Check the message and the model id.',
-    not_found: 'That conversation no longer exists. Refreshing the list.',
-    forbidden: 'Only administrators can view or change the OpenRouter key.',
-    unauthenticated: 'Sign in again to use Sidecar AI.',
-    legacy_unavailable: 'Legacy conversations are not available right now.',
-    ai_not_configured: 'No OpenRouter key is configured yet. Open AI settings, save a key, then send the message again.',
-    ai_upstream_error: 'The model provider rejected the request. Try again, or pick another model.',
-    ai_empty_response: 'The model returned an empty reply. Try again.',
-    ai_unavailable: 'The assistant could not answer just now. Your message was saved — try again in a moment.',
-});
-
-const errorCopy = (code: string | null): string | null =>
-    (code ? ERROR_COPY[code] ?? 'The request failed. Try again.' : null);
-
-const when = (value: string): string => {
-    const ms = Date.parse(value);
-    if (!Number.isFinite(ms)) return '';
-    const date = new Date(ms);
-    return `${date.toLocaleDateString()} ${date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-};
-
-const shortWhen = (value: string): string => {
-    const ms = Date.parse(value);
-    if (!Number.isFinite(ms)) return '';
-    const date = new Date(ms);
-    const now = new Date();
-    const sameDay = date.getFullYear() === now.getFullYear()
-        && date.getMonth() === now.getMonth()
-        && date.getDate() === now.getDate();
-    return sameDay ? date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : date.toLocaleDateString();
-};
-
-/* -------------------------------------------------------------------------- */
-/* Inline icons (no icon package is allowed in a runtime bundle)              */
-/* -------------------------------------------------------------------------- */
-
-type IconProps = { className?: string };
-
-const icon = (className = 'h-4 w-4') => ({
-    viewBox: '0 0 24 24',
-    fill: 'none' as const,
-    stroke: 'currentColor',
-    strokeWidth: 1.8,
-    strokeLinecap: 'round' as const,
-    strokeLinejoin: 'round' as const,
-    className,
-    'aria-hidden': true,
-});
-
-const SparklesIcon = ({ className }: IconProps) => (
-    <svg width={16} height={16} {...icon(className)}>
-        <path d="M12 3.5l1.7 4.3 4.3 1.7-4.3 1.7L12 15.5l-1.7-4.3L6 9.5l4.3-1.7z" />
-        <path d="M18.5 15.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z" />
-        <path d="M5 16.5l.6 1.4 1.4.6-1.4.6L5 20.5l-.6-1.4L3 18.5l1.4-.6z" />
-    </svg>
-);
-
-const PlusIcon = ({ className }: IconProps) => (
-    <svg width={16} height={16} {...icon(className)}>
-        <path d="M12 5v14M5 12h14" />
-    </svg>
-);
-
-const SendIcon = ({ className }: IconProps) => (
-    <svg width={16} height={16} {...icon(className)}>
-        <path d="M4.5 11.5L20 4l-7.5 15.5-2.2-6.3z" />
-        <path d="M10.3 13.2L20 4" />
-    </svg>
-);
-
-const TrashIcon = ({ className }: IconProps) => (
-    <svg width={16} height={16} {...icon(className)}>
-        <path d="M4 7h16M10 4h4m-7 3l1 13h8l1-13" />
-        <path d="M10 11v6M14 11v6" />
-    </svg>
-);
-
-const DownloadIcon = ({ className }: IconProps) => (
-    <svg width={16} height={16} {...icon(className)}>
-        <path d="M12 4v10m0 0l-3.5-3.5M12 14l3.5-3.5" />
-        <path d="M5 17.5v1A1.5 1.5 0 006.5 20h11a1.5 1.5 0 001.5-1.5v-1" />
-    </svg>
-);
-
-const KeyIcon = ({ className }: IconProps) => (
-    <svg width={16} height={16} {...icon(className)}>
-        <circle cx="8.5" cy="8.5" r="3.5" />
-        <path d="M11 11l8 8m-3 0h3v-3" />
-    </svg>
-);
-
-const ChatIcon = ({ className }: IconProps) => (
-    <svg width={16} height={16} {...icon(className)}>
-        <path d="M20 12.5a7.5 7.5 0 01-7.5 7.5H8l-4 3v-4.2A7.5 7.5 0 0112.5 5H13a7 7 0 017 7v.5z" />
-        <path d="M9 11h6M9 14h4" />
-    </svg>
-);
-
-const RefreshIcon = ({ className }: IconProps) => (
-    <svg width={16} height={16} {...icon(className)}>
-        <path d="M20 11a8 8 0 10-2.3 5.7" />
-        <path d="M20 5v6h-6" />
-    </svg>
-);
-
-/* -------------------------------------------------------------------------- */
-/* pages — full-screen Sidecar AI workspace                                   */
-/* -------------------------------------------------------------------------- */
-
-export const AiHomePage = ({ subpath, apiBase = DEFAULT_API_BASE }: PageProps) => {
-    const base = typeof apiBase === 'string' && apiBase.startsWith('/api/p/') ? apiBase : DEFAULT_API_BASE;
-
-    const [threads, setThreads] = useState<Thread[]>([]);
-    const [listState, setListState] = useState<'loading' | 'ready' | 'error'>('loading');
-    const [selectedId, setSelectedId] = useState<string | null>(null);
-    const [detail, setDetail] = useState<{ thread: Thread; messages: Message[] } | null>(null);
-    const [threadLoading, setThreadLoading] = useState(false);
-    const [pending, setPending] = useState<string | null>(null);
-    const [error, setError] = useState<string | null>(null);
-    const [notice, setNotice] = useState<string | null>(null);
-
-    const drafts = useRef(new Map<string, string>());
-    const [draft, setDraft] = useState('');
-    const requestId = useRef(0);
-    const busy = pending !== null || threadLoading || listState === 'loading';
-    const [modelChoice, setModelChoice] = useState(DEFAULT_MODEL);
-    const [customModel, setCustomModel] = useState('');
-    const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-
-    const [configOpen, setConfigOpen] = useState(false);
-    const [configState, setConfigState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
-    const [config, setConfig] = useState<{ hasApiKey: boolean } | null>(null);
-    const [configError, setConfigError] = useState<string | null>(null);
-    const [apiKeyDraft, setApiKeyDraft] = useState('');
-
-    const [subpathLabel, setSubpathLabel] = useState('');
-    const composerRef = useRef<HTMLTextAreaElement | null>(null);
-    const transcriptEndRef = useRef<HTMLDivElement | null>(null);
-
-    const loadThreads = useCallback(async (): Promise<Thread[]> => {
-        setListState('loading');
+const store = {
+    get(key: string): string | null {
+        try { return window.localStorage.getItem(key); } catch { return null; }
+    },
+    set(key: string, value: string | null) {
         try {
-            const body = await call(`${base}/threads`);
-            const parsed = parseThreads(body);
-            if (parsed.error) {
-                setError(errorCopy(parsed.error));
-                setListState('error');
-                return [];
+            if (value === null) window.localStorage.removeItem(key);
+            else window.localStorage.setItem(key, value);
+        } catch { /* storage unavailable: the choice just is not remembered */ }
+    },
+};
+const AGENT_KEY = 'sidecar-ai:agent';
+const overlayThreadKey = (agent: AgentId) => `sidecar-ai:overlay-thread:${agent}`;
+
+const relativeTime = (iso: string): string => {
+    const time = Date.parse(iso);
+    if (!Number.isFinite(time)) return '';
+    const minutes = Math.round((Date.now() - time) / 60_000);
+    if (minutes < 1) return 'just now';
+    if (minutes < 60) return `${minutes}m ago`;
+    const hours = Math.round(minutes / 60);
+    if (hours < 24) return `${hours}h ago`;
+    return `${Math.round(hours / 24)}d ago`;
+};
+
+const sleep = (ms: number) => new Promise<void>(resolve => window.setTimeout(resolve, ms));
+
+/* -------------------------------------------------------------------------- */
+/* Status + conversation hooks                                                */
+/* -------------------------------------------------------------------------- */
+
+const useStatus = (base: string) => {
+    const [status, setStatus] = useState<Status | null>(null);
+    const [loading, setLoading] = useState(true);
+    const refresh = useCallback(async (): Promise<Status | null> => {
+        setLoading(true);
+        const result = await api(`${base}/status`);
+        const parsed = result.ok ? parseStatus(result.body) : null;
+        setStatus(parsed);
+        setLoading(false);
+        return parsed;
+    }, [base]);
+    useEffect(() => { void refresh(); }, [refresh]);
+    return { status, loading, refresh };
+};
+
+/** The installed characters (`GET agents`): the enabled roster, or the single generic assistant when none is installed. */
+const useAgents = (base: string) => {
+    const [all, setAll] = useState<AgentInfo[]>([]);
+    const [loaded, setLoaded] = useState(false);
+    const refresh = useCallback(async (): Promise<AgentInfo[]> => {
+        const result = await api(`${base}/agents`);
+        const items = result.ok ? parseAgentList(result.body) : [];
+        setAll(items);
+        setLoaded(true);
+        return items;
+    }, [base]);
+    useEffect(() => { void refresh(); }, [refresh]);
+    const roster = useMemo(() => rosterOf(all), [all]);
+    const lookup = useCallback((id: unknown) => pickAgent(roster, all, id), [roster, all]);
+    return { all, roster, lookup, loaded, refresh };
+};
+
+const statusLabel = (status: Status | null, loading: boolean): { text: string; tone: 'ok' | 'warn' | 'off' } => {
+    if (!status) return { text: loading ? 'Checking…' : 'Unavailable', tone: 'off' };
+    if (status.mode === 'sidecar_ai') return status.backend?.ready ? { text: 'Sidecar AI · ready', tone: 'ok' } : { text: 'Sidecar AI · unreachable', tone: 'warn' };
+    if (status.mode === 'openrouter') return { text: 'OpenRouter', tone: 'ok' };
+    return { text: 'Not configured', tone: 'off' };
+};
+
+type Phase = 'idle' | 'loading' | 'sending' | 'running';
+type SendOptions = {
+    agentId: AgentId;
+    includeContext?: { tickets?: boolean; kb?: boolean; contacts?: boolean };
+    pageContext?: { surface: string; recordId?: string } | null;
+};
+
+/**
+ * One conversation: loading a thread, sending a turn and — for `sidecar_ai` runs — polling the durable event stream
+ * (`async_run`), streaming deltas into `stream`. OpenRouter answers synchronously. `token` invalidates a stale poll loop
+ * whenever the conversation is switched, cancelled or unmounted.
+ */
+const useConversation = (base: string, onChanged?: () => void) => {
+    const [thread, setThread] = useState<Thread | null>(null);
+    const [messages, setMessages] = useState<Message[]>([]);
+    const [phase, setPhase] = useState<Phase>('idle');
+    const [stream, setStream] = useState('');
+    const [activity, setActivity] = useState<string | null>(null);
+    const [error, setError] = useState<string | null>(null);
+    const [flash, setFlash] = useState(false);
+    const token = useRef(0);
+    const threadRef = useRef<Thread | null>(null);
+    threadRef.current = thread;
+    const changed = useRef(onChanged);
+    changed.current = onChanged;
+    const flashTimer = useRef<number | undefined>(undefined);
+    /** The in-flight poll request: aborted on unmount, thread switch, new send and cancel. */
+    const pollAbort = useRef<AbortController | null>(null);
+    const abortPoll = () => {
+        pollAbort.current?.abort();
+        pollAbort.current = null;
+    };
+
+    useEffect(() => () => {
+        token.current += 1;
+        abortPoll();
+        window.clearTimeout(flashTimer.current);
+    }, []);
+
+    const celebrate = () => {
+        setFlash(true);
+        window.clearTimeout(flashTimer.current);
+        flashTimer.current = window.setTimeout(() => setFlash(false), 3500);
+    };
+
+    const appendOnce = (message: Message | null) => {
+        if (!message) return;
+        setMessages(current => (current.some(item => item.id === message.id) ? current : [...current.filter(item => !item.local), message]));
+    };
+
+    const poll = useCallback(async (threadId: string, runId: string, startAfter: number, mine: number) => {
+        let after = startAfter;
+        let failures = 0;
+        let text = '';
+        for (let round = 0; round < 3000 && token.current === mine; round += 1) {
+            const controller = new AbortController();
+            pollAbort.current = controller;
+            const result = await api(`${base}/threads/${enc(threadId)}/runs/${enc(runId)}/poll?after=${after}`, { signal: controller.signal });
+            if (pollAbort.current === controller) pollAbort.current = null;
+            if (token.current !== mine || controller.signal.aborted) return;
+            if (!result.ok || !isRecord(result.body)) {
+                failures += 1;
+                if (failures >= 5) {
+                    setError(errorCode(result));
+                    setPhase('idle');
+                    setActivity(null);
+                    return;
+                }
+                await sleep(1200 * failures);
+                continue;
             }
-            setThreads(parsed.items);
-            setListState('ready');
-            return parsed.items;
-        } catch {
-            setError(ERROR_COPY.unavailable);
-            setListState('error');
-            return [];
+            failures = 0;
+            const body = result.body;
+            const events = Array.isArray(body.events) ? body.events : [];
+            for (const event of events) {
+                if (!isRecord(event) || typeof event.type !== 'string') continue;
+                const data = isRecord(event.data) ? event.data : {};
+                if (event.type === 'message.started') {
+                    if (text.trim().length > 0) text += '\n\n';
+                } else if (event.type === 'message.delta' && typeof data.text === 'string') {
+                    text += data.text;
+                } else if (event.type === 'tool.started' || event.type === 'delegation.started') {
+                    setActivity(str(data.title) || (event.type === 'tool.started' ? 'Reading Sidecar data' : 'Delegating'));
+                } else if (event.type === 'tool.completed' || event.type === 'delegation.completed') {
+                    setActivity(null);
+                }
+            }
+            if (events.length > 0) setStream(text);
+            if (Number.isFinite(Number(body.lastSeq))) after = Math.max(after, Number(body.lastSeq));
+
+            if (body.done === true) {
+                const status = str(body.status);
+                const latest = parseThread(body.thread);
+                if (latest) setThread(latest);
+                setActivity(null);
+                setStream('');
+                setPhase('idle');
+                if (status === 'completed') {
+                    appendOnce(parseMessage(body.assistantMessage));
+                    celebrate();
+                } else if (status === 'failed') {
+                    setError(str(body.error) || 'ai_run_failed');
+                    setThread(current => (current ? { ...current, active_run_id: null } : current));
+                } else {
+                    setThread(current => (current ? { ...current, active_run_id: null } : current));
+                }
+                changed.current?.();
+                return;
+            }
+            if (events.length === 0) await sleep(400);
         }
     }, [base]);
 
-    const openThread = useCallback(async (id: string) => {
-        const request = ++requestId.current;
-        setDetail(current => current?.thread.id === id ? current : null);
-        setDraft(drafts.current.get(id) ?? '');
-        setSelectedId(id);
-        setThreadLoading(true);
+    const open = useCallback(async (id: string): Promise<boolean> => {
+        const mine = ++token.current;
+        abortPoll();
+        setPhase('loading');
         setError(null);
-        setNotice(null);
-        try {
-            const body = await call(`${base}/threads/${encodeURIComponent(id)}`);
-            if (request !== requestId.current) return;
-            const parsed = parseDetail(body);
-            if (parsed.error) {
-                setError(errorCopy(parsed.error));
-                setDetail(null);
-                if (parsed.error === 'not_found') {
-                    setSelectedId(null);
-                    void loadThreads();
-                }
+        setStream('');
+        setActivity(null);
+        const result = await api(`${base}/threads/${enc(id)}`);
+        if (token.current !== mine) return false;
+        const loaded = result.ok && isRecord(result.body) ? parseThread(result.body.item) : null;
+        if (!loaded) {
+            setThread(null);
+            setMessages([]);
+            setPhase('idle');
+            setError(errorCode(result));
+            return false;
+        }
+        setThread(loaded);
+        setMessages(isRecord(result.body) && Array.isArray(result.body.messages)
+            ? result.body.messages.map(parseMessage).filter((item): item is Message => item !== null) : []);
+        if (loaded.active_run_id) {
+            setPhase('running');
+            void poll(loaded.id, loaded.active_run_id, 0, mine);
+        } else {
+            setPhase('idle');
+        }
+        return true;
+    }, [base, poll]);
+
+    const reset = useCallback(() => {
+        token.current += 1;
+        abortPoll();
+        setThread(null);
+        setMessages([]);
+        setStream('');
+        setActivity(null);
+        setError(null);
+        setPhase('idle');
+    }, []);
+
+    const send = useCallback(async (content: string, options: SendOptions) => {
+        const text = content.trim();
+        if (!text) return;
+        const mine = ++token.current;
+        abortPoll();
+        setError(null);
+        setStream('');
+        setPhase('sending');
+
+        let current = threadRef.current;
+        if (!current) {
+            const created = await api(`${base}/threads`, { method: 'POST', body: { agentId: options.agentId } });
+            if (token.current !== mine) return;
+            current = created.ok && isRecord(created.body) ? parseThread(created.body.item) : null;
+            if (!current) {
+                setError(errorCode(created));
+                setPhase('idle');
                 return;
             }
-            setDetail(parsed.thread ? { thread: parsed.thread, messages: parsed.messages } : null);
-        } catch {
-            if (request !== requestId.current) return;
-            setError(ERROR_COPY.unavailable);
-        } finally {
-            if (request === requestId.current) setThreadLoading(false);
+            setThread(current);
         }
-    }, [base, loadThreads]);
 
-    const selectThread = (id: string) => {
-        setConfirmDeleteId(null);
-        void openThread(id);
+        const localId = `local-${Date.now()}`;
+        setMessages(list => [...list, { id: localId, thread_id: current!.id, role: 'user', content: text, agent_id: null, created_at: new Date().toISOString(), local: true }]);
+
+        const result = await api(`${base}/threads/${enc(current.id)}/messages`, {
+            method: 'POST',
+            body: {
+                content: text,
+                agentId: options.agentId,
+                ...(options.includeContext && Object.values(options.includeContext).some(Boolean) ? { includeContext: options.includeContext } : {}),
+                ...(options.pageContext ? { pageContext: options.pageContext } : {}),
+            },
+        });
+        const body = isRecord(result.body) ? result.body : {};
+        if (token.current !== mine) {
+            // If the user clicked Stop while POST was in flight and a run was created, cancel it instead of leaving it orphaned.
+            if (result.ok && body.mode === 'async_run' && typeof body.runId === 'string') {
+                void api(`${base}/threads/${enc(current.id)}/runs/${enc(body.runId)}/cancel`, { method: 'POST', body: {} });
+            }
+            return;
+        }
+        const userMessage = parseMessage(body.userMessage);
+        const swapLocal = () => setMessages(list => list.map(item => (item.id === localId ? (userMessage ?? { ...item, local: false }) : item)));
+
+        if (!result.ok) {
+            swapLocal();
+            setError(errorCode(result));
+            setPhase('idle');
+            return;
+        }
+        swapLocal();
+        const latest = parseThread(body.thread);
+        if (latest) setThread(latest);
+        if (body.mode === 'async_run' && typeof body.runId === 'string') {
+            setPhase('running');
+            void poll(current.id, body.runId, 0, mine);
+            return;
+        }
+        appendOnce(parseMessage(body.assistantMessage));
+        setPhase('idle');
+        celebrate();
+        changed.current?.();
+    }, [base, poll]);
+
+    const cancel = useCallback(async () => {
+        const current = threadRef.current;
+        const runId = current?.active_run_id;
+        abortPoll();
+        const mine = ++token.current;
+        setActivity(null);
+        if (!current || !runId) {
+            setStream('');
+            setPhase('idle');
+            return;
+        }
+        const result = await api(`${base}/threads/${enc(current.id)}/runs/${enc(runId)}/cancel`, { method: 'POST', body: {} });
+        if (token.current !== mine) return;
+        const cancelBody = isRecord(result.body) ? result.body : {};
+        if (!result.ok || cancelBody.alreadyTerminal === true) {
+            // Not cancelled (either upstream error or run already completed): keep following so the reply finalizes cleanly.
+            if (!result.ok) setError(errorCode(result));
+            setStream('');
+            setPhase('running');
+            void poll(current.id, runId, 0, mine);
+            return;
+        }
+        const latest = parseThread(cancelBody.thread);
+        setStream('');
+        setPhase('idle');
+        setThread(value => latest ?? (value ? { ...value, active_run_id: null } : value));
+        changed.current?.();
+    }, [base, poll]);
+
+    return { thread, messages, phase, stream, activity, error, flash, setError, open, reset, send, cancel };
+};
+
+const deriveAvatarState = (input: { configured: boolean | null; phase: Phase; activity: string | null; error: string | null; flash: boolean }): AvatarState => {
+    if (input.phase === 'running' || input.phase === 'sending') return input.activity ? 'working' : 'thinking';
+    if (input.error) return 'warning';
+    if (input.flash) return 'success';
+    if (input.configured === false) return 'offline';
+    return 'idle';
+};
+
+/* -------------------------------------------------------------------------- */
+/* Shared UI                                                                  */
+/* -------------------------------------------------------------------------- */
+
+const T = {
+    bg: '#09090b', panel: '#111113', card: '#18181b', raised: '#27272a', border: '#27272a', borderHi: '#3f3f46',
+    text: '#f4f4f5', muted: '#a1a1aa', dim: '#71717a', ok: '#34d399', warn: '#fbbf24', danger: '#f87171',
+};
+
+const GLOBAL_CSS = `
+@keyframes sai-pulse{0%,100%{opacity:.45}50%{opacity:1}}
+@keyframes sai-pop{from{opacity:0;transform:translateY(8px) scale(.98)}to{opacity:1;transform:none}}
+.sai-pulse{animation:sai-pulse 1.4s ease-in-out infinite}
+.sai-pop{animation:sai-pop .16s ease-out}
+@media (prefers-reduced-motion: reduce){.sai-pulse,.sai-pop{animation:none}}
+.sai-scroll{scrollbar-width:thin;scrollbar-color:#3f3f46 transparent}
+.sai-md p{margin:0 0 .6em}.sai-md p:last-child{margin-bottom:0}
+.sai-md ul,.sai-md ol{margin:0 0 .6em;padding-left:1.25em}
+.sai-md li{margin:.15em 0}
+`;
+const GlobalStyle = () => <style>{GLOBAL_CSS}</style>;
+
+const inputStyle: CSSProperties = {
+    width: '100%', boxSizing: 'border-box', background: T.bg, color: T.text, border: `1px solid ${T.borderHi}`,
+    borderRadius: 10, padding: '8px 10px', fontSize: 14, lineHeight: 1.4, outline: 'none', fontFamily: 'inherit',
+};
+
+const Icon = ({ path, size = 16 }: { path: string; size?: number }) => (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d={path} />
+    </svg>
+);
+const ICON = {
+    send: 'M22 2 11 13M22 2l-7 20-4-9-9-4 20-7z',
+    close: 'M18 6 6 18M6 6l12 12',
+    plus: 'M12 5v14M5 12h14',
+    trash: 'M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6',
+    gear: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z',
+    stop: 'M6 6h12v12H6z',
+    copy: 'M9 9h11v11H9zM5 15H4V4h11v1',
+    expand: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7',
+    paperclip: 'M21 12.5 12.5 21a5.5 5.5 0 0 1-8-8l9-9a3.7 3.7 0 0 1 5.3 5.3l-9 9a1.8 1.8 0 0 1-2.6-2.6l8-8',
+};
+
+const StatusPill = ({ status, loading }: { status: Status | null; loading: boolean }) => {
+    const { text, tone } = statusLabel(status, loading);
+    const color = tone === 'ok' ? T.ok : tone === 'warn' ? T.warn : T.dim;
+    return (
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '2px 9px', borderRadius: 999, border: `1px solid ${T.borderHi}`, fontSize: 11, color: T.muted, whiteSpace: 'nowrap' }}>
+            <span style={{ width: 7, height: 7, borderRadius: '50%', background: color }} />
+            {text}
+        </span>
+    );
+};
+
+/* ---- Markdown (headings, lists, bold, inline code, fenced code with Copy) ---- */
+
+type Block =
+    | { kind: 'p'; text: string }
+    | { kind: 'h'; level: number; text: string }
+    | { kind: 'ul' | 'ol'; items: string[] }
+    | { kind: 'code'; lang: string; text: string };
+
+const parseBlocks = (source: string): Block[] => {
+    const blocks: Block[] = [];
+    const lines = source.replace(/\r\n/g, '\n').split('\n');
+    let paragraph: string[] = [];
+    const flush = () => {
+        if (paragraph.length > 0) blocks.push({ kind: 'p', text: paragraph.join(' ') });
+        paragraph = [];
+    };
+    for (let index = 0; index < lines.length; index += 1) {
+        const line = lines[index];
+        const fence = /^\s*```\s*([A-Za-z0-9_+-]*)\s*$/.exec(line);
+        if (fence) {
+            flush();
+            const code: string[] = [];
+            index += 1;
+            while (index < lines.length && !/^\s*```\s*$/.test(lines[index])) { code.push(lines[index]); index += 1; }
+            blocks.push({ kind: 'code', lang: fence[1], text: code.join('\n') });
+            continue;
+        }
+        const heading = /^(#{1,4})\s+(.*)$/.exec(line);
+        if (heading) { flush(); blocks.push({ kind: 'h', level: heading[1].length, text: heading[2] }); continue; }
+        const bullet = /^\s*[-*•]\s+(.*)$/.exec(line);
+        const numbered = /^\s*\d+[.)]\s+(.*)$/.exec(line);
+        if (bullet || numbered) {
+            flush();
+            const kind = bullet ? 'ul' : 'ol';
+            const last = blocks[blocks.length - 1];
+            const text = (bullet ?? numbered)![1];
+            if (last && last.kind === kind) last.items.push(text);
+            else blocks.push({ kind, items: [text] });
+            continue;
+        }
+        if (line.trim() === '') { flush(); continue; }
+        paragraph.push(line.trim());
+    }
+    flush();
+    return blocks;
+};
+
+const INLINE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^)\s]+\))/g;
+const renderInline = (text: string): ReactNode[] =>
+    text.split(INLINE).map((part, index) => {
+        if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+            return <code key={index} style={{ background: T.raised, borderRadius: 5, padding: '1px 5px', fontSize: '0.88em', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>{part.slice(1, -1)}</code>;
+        }
+        if (part.startsWith('**') && part.endsWith('**') && part.length > 4) return <strong key={index}>{part.slice(2, -2)}</strong>;
+        const link = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(part);
+        if (link) return <a key={index} href={link[2]} target="_blank" rel="noopener noreferrer" style={{ color: '#7dd3fc' }}>{link[1]}</a>;
+        return part;
+    });
+
+const CodeBlock = ({ lang, text }: { lang: string; text: string }) => {
+    const [copied, setCopied] = useState(false);
+    const copy = async () => {
+        try {
+            await navigator.clipboard.writeText(text);
+            setCopied(true);
+            window.setTimeout(() => setCopied(false), 1500);
+        } catch { /* clipboard unavailable */ }
+    };
+    return (
+        <div style={{ margin: '0 0 .6em', border: `1px solid ${T.borderHi}`, borderRadius: 10, overflow: 'hidden', background: T.bg }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '4px 8px 4px 10px', background: T.card, fontSize: 11, color: T.muted }}>
+                <span>{lang || 'code'}</span>
+                <button type="button" onClick={() => void copy()} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, background: 'transparent', border: 0, color: copied ? T.ok : T.muted, cursor: 'pointer', fontSize: 11 }}>
+                    <Icon path={ICON.copy} size={12} /> {copied ? 'Copied' : 'Copy'}
+                </button>
+            </div>
+            <pre className="sai-scroll" style={{ margin: 0, padding: '8px 10px', overflowX: 'auto', fontSize: 12.5, lineHeight: 1.5, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', color: T.text }}>{text}</pre>
+        </div>
+    );
+};
+
+const Markdown = ({ text }: { text: string }) => {
+    const blocks = useMemo(() => parseBlocks(text), [text]);
+    return (
+        <div className="sai-md" style={{ fontSize: 14, lineHeight: 1.55, color: T.text, overflowWrap: 'anywhere' }}>
+            {blocks.map((block, index) => {
+                if (block.kind === 'code') return <CodeBlock key={index} lang={block.lang} text={block.text} />;
+                if (block.kind === 'h') {
+                    return <div key={index} style={{ fontWeight: 600, fontSize: block.level <= 1 ? 17 : block.level === 2 ? 15.5 : 14.5, margin: '.4em 0 .35em' }}>{renderInline(block.text)}</div>;
+                }
+                if (block.kind === 'p') return <p key={index}>{renderInline(block.text)}</p>;
+                const items = block.items.map((item, i) => <li key={i}>{renderInline(item)}</li>);
+                return block.kind === 'ul' ? <ul key={index}>{items}</ul> : <ol key={index}>{items}</ol>;
+            })}
+        </div>
+    );
+};
+
+/* ---- Transcript ---- */
+
+type TranscriptProps = {
+    agent: AgentInfo;
+    lookup: (id: unknown) => AgentInfo;
+    messages: Message[];
+    stream: string;
+    activity: string | null;
+    phase: Phase;
+    compact?: boolean;
+};
+
+const Transcript = ({ agent, lookup, messages, stream, activity, phase, compact = false }: TranscriptProps) => {
+    const endRef = useRef<HTMLDivElement | null>(null);
+    useEffect(() => {
+        endRef.current?.scrollIntoView?.({ block: 'end' });
+    }, [messages.length, stream, phase, activity]);
+    const busy = phase === 'running' || phase === 'sending';
+    return (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: compact ? 10 : 14 }}>
+            {messages.map(message => {
+                if (message.role === 'user') {
+                    return (
+                        <div key={message.id} style={{ alignSelf: 'flex-end', maxWidth: '86%', background: T.raised, borderRadius: '14px 14px 4px 14px', padding: '8px 12px', opacity: message.local ? 0.7 : 1 }}>
+                            <div style={{ fontSize: 14, lineHeight: 1.5, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', color: T.text }}>{message.content}</div>
+                        </div>
+                    );
+                }
+                const speaker = message.agent_id ? lookup(message.agent_id) : agent;
+                return (
+                    <div key={message.id} style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+                        <AgentFace agent={speaker} size={compact ? 26 : 30} />
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ fontSize: 11, color: speaker.accentColor, fontWeight: 600, marginBottom: 2 }}>{speaker.displayName}</div>
+                            <Markdown text={message.content} />
+                        </div>
+                    </div>
+                );
+            })}
+            {busy ? (
+                <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+                    <AgentFace agent={agent} size={compact ? 26 : 30} />
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ fontSize: 11, color: agent.accentColor, fontWeight: 600, marginBottom: 2 }}>{agent.displayName}</div>
+                        {stream ? <Markdown text={stream} /> : null}
+                        <div className="sai-pulse" style={{ fontSize: 12, color: T.muted, marginTop: stream ? 6 : 0 }}>{activity ?? (stream ? 'Writing…' : 'Thinking…')}</div>
+                    </div>
+                </div>
+            ) : null}
+            <div ref={endRef} />
+        </div>
+    );
+};
+
+/* ---- Composer ---- */
+
+type ContextFlags = { tickets: boolean; kb: boolean; contacts: boolean };
+
+type ComposerProps = {
+    value: string;
+    onChange: (value: string) => void;
+    onSend: () => void;
+    onCancel: () => void;
+    phase: Phase;
+    accent: string;
+    placeholder: string;
+    flags?: ContextFlags;
+    onFlags?: (flags: ContextFlags) => void;
+    compact?: boolean;
+};
+
+const Composer = ({ value, onChange, onSend, onCancel, phase, accent, placeholder, flags, onFlags, compact = false }: ComposerProps) => {
+    const busy = phase === 'running' || phase === 'sending';
+    const disabled = phase === 'loading';
+    const flagButton = (key: keyof ContextFlags, label: string) => (
+        <button
+            key={key}
+            type="button"
+            aria-pressed={flags?.[key] === true}
+            onClick={() => flags && onFlags?.({ ...flags, [key]: !flags[key] })}
+            style={{
+                display: 'inline-flex', alignItems: 'center', gap: 4, padding: '3px 9px', borderRadius: 999, fontSize: 12, cursor: 'pointer',
+                border: `1px solid ${flags?.[key] ? accent : T.borderHi}`, background: flags?.[key] ? `${accent}26` : 'transparent', color: flags?.[key] ? T.text : T.muted,
+            }}
+        >
+            {label}
+        </button>
+    );
+    return (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {flags && onFlags ? (
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: T.dim }}><Icon path={ICON.paperclip} size={12} /> Context</span>
+                    {flagButton('tickets', 'Tickets')}
+                    {flagButton('kb', 'KB')}
+                    {flagButton('contacts', 'Contacts')}
+                </div>
+            ) : null}
+            <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
+                <textarea
+                    value={value}
+                    disabled={disabled}
+                    rows={compact ? 2 : 3}
+                    maxLength={16000}
+                    placeholder={placeholder}
+                    aria-label="Message"
+                    onChange={event => onChange(event.target.value)}
+                    onKeyDown={event => {
+                        if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                            event.preventDefault();
+                            if (!busy && value.trim().length > 0) onSend();
+                        }
+                    }}
+                    style={{ ...inputStyle, resize: 'none', flex: 1 }}
+                />
+                {busy ? (
+                    <button type="button" className="app-danger-button app-touch-target" onClick={onCancel} aria-label="Stop" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <Icon path={ICON.stop} size={14} /> {compact ? null : 'Stop'}
+                    </button>
+                ) : (
+                    <button
+                        type="button"
+                        className="app-primary-button app-touch-target"
+                        disabled={disabled || value.trim().length === 0}
+                        onClick={onSend}
+                        aria-label="Send"
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                    >
+                        <Icon path={ICON.send} size={14} /> {compact ? null : 'Send'}
+                    </button>
+                )}
+            </div>
+        </div>
+    );
+};
+
+const ErrorBanner = ({ code, onClose }: { code: string; onClose: () => void }) => (
+    <div role="alert" style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8, border: '1px solid #7f1d1d99', background: '#450a0a66', color: '#fca5a5', borderRadius: 10, padding: '8px 10px', fontSize: 13, lineHeight: 1.4 }}>
+        <span>{errorCopy(code)}</span>
+        <button type="button" onClick={onClose} aria-label="Dismiss" style={{ background: 'transparent', border: 0, color: 'inherit', cursor: 'pointer', padding: 0 }}><Icon path={ICON.close} size={14} /></button>
+    </div>
+);
+
+const PromptChips = ({ agent, onPick, compact = false }: { agent: AgentInfo; onPick: (prompt: string) => void; compact?: boolean }) => (
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+        {agent.suggestedPrompts.slice(0, compact ? 2 : 3).map(prompt => (
+            <button
+                key={prompt}
+                type="button"
+                onClick={() => onPick(prompt)}
+                style={{ textAlign: 'left', padding: '6px 11px', borderRadius: 999, border: `1px solid ${agent.accentColor}66`, background: 'transparent', color: T.text, fontSize: 12.5, cursor: 'pointer', lineHeight: 1.35 }}
+            >
+                {prompt}
+            </button>
+        ))}
+    </div>
+);
+
+/* -------------------------------------------------------------------------- */
+/* overlays — global floating companion                                       */
+/* -------------------------------------------------------------------------- */
+
+type OverlayProps = { currentPath?: string; securityLevel?: string; apiBase?: string };
+type PageContextInfo = { surface: 'tickets' | 'kb' | 'contacts' | 'scratchpad'; recordId?: string; label: string };
+
+/** The record the user is looking at, read from the live `pathname + search`. */
+const parsePageContext = (path: string): PageContextInfo | null => {
+    let url: URL;
+    try { url = new URL(path, 'http://sidecar.local'); } catch { return null; }
+    const pathname = url.pathname.replace(/\/+$/, '');
+    const pick = (name: string) => {
+        const value = url.searchParams.get(name);
+        return value && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(value) ? value : undefined;
+    };
+    if (pathname === '/p/plugin.tickets') {
+        const recordId = pick('ticket');
+        return { surface: 'tickets', recordId, label: recordId ? 'Ticket in view' : 'Tickets' };
+    }
+    if (pathname === '/p/plugin.kb') {
+        const recordId = pick('article');
+        return { surface: 'kb', recordId, label: recordId ? 'KB article in view' : 'Knowledge base' };
+    }
+    if (pathname === '/p/plugin.contacts') {
+        const recordId = pick('contact');
+        return { surface: 'contacts', recordId, label: recordId ? 'Contact in view' : 'Contacts' };
+    }
+    if (pathname === '/p/plugin.scratchpad') return { surface: 'scratchpad', label: 'Scratchpad' };
+    return null;
+};
+
+const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
+    const base = safeBase(apiBase);
+    const [open, setOpen] = useState(false);
+    const [chosenId, setChosenId] = useState<AgentId>(() => store.get(AGENT_KEY) ?? FALLBACK_ID);
+    const [draft, setDraft] = useState('');
+    const [usePage, setUsePage] = useState(true);
+    const { status, loading, refresh } = useStatus(base);
+    const { roster, lookup } = useAgents(base);
+    const agent = activeAgent(roster, chosenId);
+    const agentId = agent.id;
+    const conversation = useConversation(base);
+    const { open: openThread, reset, thread } = conversation;
+    const loadedFor = useRef<AgentId | null>(null);
+    const pageContext = useMemo(() => parsePageContext(currentPath), [currentPath]);
+    const configured = status ? status.mode !== 'unconfigured' : null;
+    const avatarState = deriveAvatarState({ configured, phase: conversation.phase, activity: conversation.activity, error: conversation.error, flash: conversation.flash });
+
+    // Restore this character's quick thread the first time the panel opens and whenever the character changes.
+    useEffect(() => {
+        if (!open || loadedFor.current === agentId) return;
+        loadedFor.current = agentId;
+        const remembered = store.get(overlayThreadKey(agentId));
+        if (remembered) {
+            void openThread(remembered).then(found => { if (!found) store.set(overlayThreadKey(agentId), null); });
+        } else {
+            reset();
+        }
+    }, [open, agentId, openThread, reset]);
+
+    useEffect(() => {
+        if (thread && thread.agent_id === agentId) store.set(overlayThreadKey(agentId), thread.id);
+    }, [thread, agentId]);
+
+    const choose = (next: AgentId) => {
+        if (next === agentId) return;
+        store.set(AGENT_KEY, next);
+        setChosenId(next);
+        setDraft('');
     };
 
-    // First paint: the caller's conversations, with the most recent one opened.
+    const send = (text: string) => {
+        if (!text.trim()) return;
+        setDraft('');
+        void conversation.send(text, {
+            agentId,
+            pageContext: usePage && pageContext ? { surface: pageContext.surface, ...(pageContext.recordId ? { recordId: pageContext.recordId } : {}) } : null,
+        });
+    };
+
+    const newChat = () => {
+        store.set(overlayThreadKey(agentId), null);
+        reset();
+        setDraft('');
+    };
+
+    const toggle = () => {
+        setOpen(value => {
+            if (!value) void refresh();
+            return !value;
+        });
+    };
+
+    return (
+        <>
+            <GlobalStyle />
+            {open ? (
+                <section
+                    className="sai-pop"
+                    aria-label="Sidecar AI"
+                    style={{
+                        position: 'fixed', right: 16, bottom: 88, zIndex: 70, width: 'min(25rem, calc(100vw - 2rem))', maxHeight: '75vh',
+                        display: 'flex', flexDirection: 'column', background: T.card, color: T.text, border: `1px solid ${T.borderHi}`,
+                        borderRadius: 18, boxShadow: '0 24px 60px rgba(0,0,0,.55)', overflow: 'hidden',
+                    }}
+                >
+                    <header style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 12px', borderBottom: `1px solid ${T.border}`, background: `linear-gradient(135deg, ${agent.accentColor}22, transparent)` }}>
+                        <AgentAvatar agent={agent} state={avatarState} size={44} />
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ fontWeight: 600, fontSize: 15 }}>{agent.displayName}</div>
+                            <div style={{ fontSize: 11.5, color: T.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{agent.role}</div>
+                        </div>
+                        <button type="button" onClick={newChat} aria-label="New chat" title="New chat" style={{ background: 'transparent', border: 0, color: T.muted, cursor: 'pointer', padding: 4 }}><Icon path={ICON.plus} /></button>
+                        <button type="button" onClick={toggle} aria-label="Close" title="Close" style={{ background: 'transparent', border: 0, color: T.muted, cursor: 'pointer', padding: 4 }}><Icon path={ICON.close} /></button>
+                    </header>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '6px 10px', borderBottom: `1px solid ${T.border}`, overflowX: 'auto' }} className="sai-scroll" role="tablist" aria-label="Characters">
+                        {roster.length > 1 ? roster.map(item => (
+                            <button
+                                key={item.id}
+                                type="button"
+                                role="tab"
+                                aria-selected={item.id === agentId}
+                                title={item.displayName}
+                                onClick={() => choose(item.id)}
+                                style={{
+                                    flexShrink: 0, padding: 2, borderRadius: 12, cursor: 'pointer', background: item.id === agentId ? `${item.accentColor}2e` : 'transparent',
+                                    border: `1.5px solid ${item.id === agentId ? item.accentColor : 'transparent'}`, opacity: item.id === agentId ? 1 : 0.75,
+                                }}
+                            >
+                                <AgentAvatar agent={item} state={configured === false ? 'offline' : 'idle'} size={34} />
+                            </button>
+                        )) : null}
+                        <span style={{ marginLeft: 'auto', flexShrink: 0 }}><StatusPill status={status} loading={loading} /></span>
+                    </div>
+
+                    {pageContext ? (
+                        <div style={{ padding: '6px 12px 0' }}>
+                            <button
+                                type="button"
+                                aria-pressed={usePage}
+                                onClick={() => setUsePage(value => !value)}
+                                title="Share what you are looking at with this conversation"
+                                style={{
+                                    display: 'inline-flex', alignItems: 'center', gap: 5, padding: '3px 10px', borderRadius: 999, fontSize: 12, cursor: 'pointer',
+                                    border: `1px solid ${usePage ? agent.accentColor : T.borderHi}`, background: usePage ? `${agent.accentColor}26` : 'transparent', color: usePage ? T.text : T.muted,
+                                }}
+                            >
+                                <Icon path={ICON.paperclip} size={12} /> {pageContext.label}{usePage ? '' : ' (off)'}
+                            </button>
+                        </div>
+                    ) : null}
+
+                    <div className="sai-scroll" style={{ flex: 1, minHeight: 140, overflowY: 'auto', padding: 12 }}>
+                        {conversation.messages.length === 0 && conversation.phase === 'idle' ? (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                                <div style={{ fontSize: 14, lineHeight: 1.5, color: T.muted }}>{agent.greeting}</div>
+                                <PromptChips agent={agent} compact onPick={send} />
+                            </div>
+                        ) : (
+                            <Transcript agent={agent} lookup={lookup} messages={conversation.messages} stream={conversation.stream} activity={conversation.activity} phase={conversation.phase} compact />
+                        )}
+                    </div>
+
+                    <div style={{ padding: '4px 12px 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        {conversation.error ? <ErrorBanner code={conversation.error} onClose={() => conversation.setError(null)} /> : null}
+                        <Composer
+                            compact
+                            value={draft}
+                            onChange={setDraft}
+                            onSend={() => send(draft)}
+                            onCancel={() => void conversation.cancel()}
+                            phase={conversation.phase}
+                            accent={agent.accentColor}
+                            placeholder={`Message ${agent.displayName}…`}
+                        />
+                        <a href={PAGE_HREF} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: '#7dd3fc', textDecoration: 'none' }}>
+                            <Icon path={ICON.expand} size={12} /> Open full workspace
+                        </a>
+                    </div>
+                </section>
+            ) : null}
+
+            <button
+                type="button"
+                onClick={toggle}
+                aria-label={open ? 'Close Sidecar AI' : `Open Sidecar AI with ${agent.displayName}`}
+                aria-expanded={open}
+                style={{
+                    position: 'fixed', right: 16, bottom: 16, zIndex: 70, display: 'flex', alignItems: 'center', gap: 8, padding: '4px 14px 4px 4px', cursor: 'pointer',
+                    background: T.card, color: T.text, border: `1.5px solid ${agent.accentColor}`, borderRadius: 999, boxShadow: `0 8px 24px rgba(0,0,0,.45), 0 0 0 3px ${agent.accentColor}1f`,
+                }}
+            >
+                <AgentAvatar agent={agent} state={avatarState} size={52} />
+                <span style={{ fontSize: 13.5, fontWeight: 600 }}>{agent.displayName}</span>
+            </button>
+        </>
+    );
+};
+
+/** Hidden on the full workspace so the companion never doubles up with the page it launches. */
+export const AiOverlay = (props: OverlayProps) => {
+    const pathname = (props.currentPath ?? '').split(/[?#]/)[0];
+    if (pathname === PAGE_HREF || pathname.startsWith(`${PAGE_HREF}/`)) return null;
+    return <AiOverlayInner {...props} />;
+};
+
+/* -------------------------------------------------------------------------- */
+/* pages — full Sidecar AI workspace (`/p/plugin.ai`)                         */
+/* -------------------------------------------------------------------------- */
+
+type PageProps = { subpath?: string; apiBase?: string };
+
+const useNarrow = (): boolean => {
+    const [narrow, setNarrow] = useState(() => typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 820px)').matches);
+    useEffect(() => {
+        if (typeof window.matchMedia !== 'function') return undefined;
+        const query = window.matchMedia('(max-width: 820px)');
+        const update = () => setNarrow(query.matches);
+        query.addEventListener?.('change', update);
+        return () => query.removeEventListener?.('change', update);
+    }, []);
+    return narrow;
+};
+
+const FieldLabel = ({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) => (
+    <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5, color: T.muted }}>
+        <span style={{ fontWeight: 600, color: T.text }}>{label}</span>
+        {children}
+        {hint ? <span style={{ fontSize: 11.5, color: T.dim }}>{hint}</span> : null}
+    </label>
+);
+
+/* -------------------------------------------------------------------------- */
+/* Character manager (administrators): add / edit / import / export            */
+/* -------------------------------------------------------------------------- */
+
+const PACK_FORMAT = 'sidecar-ai-characters';
+const PACK_VERSION = 1;
+/** Base64 characters per upload request (96 KB): each PUT body stays far below the host's 256 KiB limit. */
+const CHUNK_CHARS = 96 * 1024;
+const MAX_ASSET_BYTES = 2_621_440;
+const IMAGE_MIMES: readonly string[] = ['image/png', 'image/jpeg', 'image/webp'];
+
+const SLOT_LABEL: Record<AssetSlot, string> = {
+    avatar: 'avatar image', portrait: 'portrait image', idle: 'idle strip', thinking: 'thinking strip', working: 'working strip',
+    success: 'success strip', warning: 'warning strip', excited: 'excited strip', offline: 'offline strip',
+};
+
+const slugify = (value: string): string => {
+    const slug = value.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/, '');
+    return AGENT_SLUG.test(slug) ? slug : 'character';
+};
+
+const randomId = (): string =>
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+
+/** The image type from the first bytes of a base64 string (PNG, JPEG, WebP only), like the server. */
+const sniffMime = (base64: string): string | null => {
+    if (base64.length < 16) return null;
+    let head: string;
+    try { head = atob(base64.slice(0, 16)); } catch { return null; }
+    const code = (index: number) => head.charCodeAt(index);
+    if (code(0) === 0x89 && head.slice(1, 4) === 'PNG') return 'image/png';
+    if (code(0) === 0xff && code(1) === 0xd8 && code(2) === 0xff) return 'image/jpeg';
+    if (head.slice(0, 4) === 'RIFF' && head.slice(8, 12) === 'WEBP') return 'image/webp';
+    return null;
+};
+
+const parseDataUrl = (value: unknown): { mime: string; base64: string } | null => {
+    if (typeof value !== 'string' || !value.startsWith('data:')) return null;
+    const comma = value.indexOf(',');
+    if (comma < 0) return null;
+    const header = value.slice(5, comma);
+    if (!/;base64$/i.test(header)) return null;
+    const base64 = value.slice(comma + 1);
+    const mime = sniffMime(base64) ?? header.replace(/;base64$/i, '').toLowerCase();
+    return { mime, base64 };
+};
+
+const blobToDataUrl = (blob: Blob): Promise<string> => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error ?? new Error('read failed'));
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.readAsDataURL(blob);
+});
+
+const readFileText = (file: File): Promise<string> => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error ?? new Error('read failed'));
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.readAsText(file);
+});
+
+const downloadJson = (filename: string, payload: unknown) => {
+    const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+    const href = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = href;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(href), 10_000);
+};
+
+/** Uploads one image slot in <= 96 KB base64 chunks. Returns an error code, or `null` on success. */
+const uploadAsset = async (
+    base: string,
+    agentId: string,
+    slot: AssetSlot,
+    mime: string,
+    base64: string,
+    onChunk?: (done: number, total: number) => void,
+): Promise<string | null> => {
+    if (!IMAGE_MIMES.includes(mime)) return 'unsupported_media_type';
+    const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+    if (Math.floor((base64.length * 3) / 4) - padding > MAX_ASSET_BYTES) return 'payload_too_large';
+    const total = Math.max(1, Math.ceil(base64.length / CHUNK_CHARS));
+    const uploadId = randomId();
+    const url = `${base}/agents/${enc(agentId)}/assets/${slot}`;
+    for (let index = 0; index < total; index += 1) {
+        const data = base64.slice(index * CHUNK_CHARS, (index + 1) * CHUNK_CHARS);
+        const body = total > 1 ? { uploadId, mimeType: mime, chunkIndex: index, totalChunks: total, data } : { mimeType: mime, data };
+        let result = await api(url, { method: 'PUT', body });
+        if (!result.ok && (result.status === 0 || result.status === 503)) result = await api(url, { method: 'PUT', body });
+        if (!result.ok) return errorCode(result);
+        onChunk?.(index + 1, total);
+        if (index === total - 1 && !(isRecord(result.body) && result.body.complete === true)) return 'unavailable';
+    }
+    return null;
+};
+
+type PackCharacter = {
+    id: string;
+    displayName: string;
+    role: string;
+    tagline: string;
+    description: string;
+    accentColor: string;
+    greeting: string;
+    systemPrompt: string;
+    suggestedPrompts: string[];
+    enabled: boolean;
+    sortOrder: number;
+    spriteConfig: SpriteConfig;
+    assets: Partial<Record<AssetSlot, string>>;
+};
+
+const fetchDataUrl = async (url: string): Promise<string | null> => {
+    try {
+        const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+        if (!response.ok) return null;
+        const url64 = await blobToDataUrl(await response.blob());
+        return parseDataUrl(url64) ? url64 : null;
+    } catch {
+        return null;
+    }
+};
+
+/** One character in the portable v1 format, images inlined as `data:<mime>;base64,...`. */
+const exportCharacter = async (
+    base: string,
+    agent: AgentInfo,
+    onSlot?: (slot: AssetSlot) => void,
+    onMissing?: (slot: AssetSlot) => void,
+): Promise<PackCharacter> => {
+    const assets: Partial<Record<AssetSlot, string>> = {};
+    for (const slot of ASSET_SLOTS) {
+        if (!agent.availableAssets.includes(slot)) continue;
+        onSlot?.(slot);
+        const dataUrl = await fetchDataUrl(`${base}/agents/${enc(agent.id)}/assets/${slot}`);
+        if (dataUrl) assets[slot] = dataUrl;
+        else onMissing?.(slot);
+    }
+    return {
+        id: agent.id,
+        displayName: agent.displayName,
+        role: agent.role,
+        tagline: agent.tagline,
+        description: agent.description,
+        accentColor: agent.accentColor,
+        greeting: agent.greeting,
+        systemPrompt: agent.systemPrompt ?? '',
+        suggestedPrompts: agent.suggestedPrompts,
+        enabled: agent.enabled,
+        sortOrder: agent.sortOrder,
+        spriteConfig: agent.spriteConfig,
+        assets,
+    };
+};
+
+type ImportEntry = { id: string; name: string; body: Record<string, unknown>; assets: Array<[AssetSlot, { mime: string; base64: string }]> };
+
+/** Validates and sanitises one pack entry into a `POST agents` body plus its decoded assets. `null` = not a character. */
+const toImportEntry = (value: unknown): ImportEntry | null => {
+    if (!isRecord(value)) return null;
+    const displayName = str(value.displayName).trim().slice(0, 80) || str(value.name).trim().slice(0, 80);
+    const rawId = typeof value.id === 'string' ? value.id : '';
+    if (!displayName && !rawId) return null;
+    const id = AGENT_SLUG.test(rawId) ? rawId : slugify(displayName || rawId);
+    const body: Record<string, unknown> = { id, displayName: displayName || id };
+    const setText = (key: string, max: number) => { if (typeof value[key] === 'string') body[key] = (value[key] as string).trim().slice(0, max); };
+    setText('role', 200); setText('tagline', 300); setText('description', 2000); setText('greeting', 1000);
+    if (typeof value.systemPrompt === 'string') body.systemPrompt = value.systemPrompt.slice(0, 8000);
+    if (typeof value.accentColor === 'string' && HEX_COLOR.test(value.accentColor)) body.accentColor = value.accentColor;
+    if (Array.isArray(value.suggestedPrompts)) {
+        body.suggestedPrompts = value.suggestedPrompts
+            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            .map(item => item.trim().slice(0, 300)).slice(0, 8);
+    }
+    if (typeof value.enabled === 'boolean') body.enabled = value.enabled;
+    if (Number.isInteger(value.sortOrder)) body.sortOrder = Math.max(-1_000_000, Math.min(1_000_000, value.sortOrder as number));
+    if (isRecord(value.spriteConfig)) {
+        const sprite: Record<string, unknown> = {};
+        const frames = Number(value.spriteConfig.frames);
+        const fps = Number(value.spriteConfig.fps);
+        if (Number.isFinite(frames) && frames >= 1 && frames <= 64) sprite.frames = Math.round(frames);
+        if (Number.isFinite(fps) && fps >= 1 && fps <= 60) sprite.fps = Math.round(fps);
+        if (Array.isArray(value.spriteConfig.pingpongStates)) {
+            sprite.pingpongStates = value.spriteConfig.pingpongStates.filter((item): item is string => typeof item === 'string' && SPRITE_STATES.includes(item));
+        }
+        body.spriteConfig = sprite;
+    }
+    const assets: ImportEntry['assets'] = [];
+    if (isRecord(value.assets)) {
+        for (const slot of ASSET_SLOTS) {
+            const parsed = parseDataUrl(value.assets[slot]);
+            if (parsed) assets.push([slot, parsed]);
+        }
+    }
+    return { id, name: displayName || id, body, assets };
+};
+
+/** The accepted shapes: the v1 wrapper, a bare list, or a single character object. */
+const packEntries = (value: unknown): ImportEntry[] | string => {
+    let raw: unknown[];
+    if (isRecord(value) && Array.isArray(value.characters)) {
+        if (value.format !== undefined && value.format !== PACK_FORMAT) return 'This file is not a Sidecar AI character pack.';
+        if (typeof value.version === 'number' && value.version > PACK_VERSION) return 'This pack was made by a newer version of Sidecar AI.';
+        raw = value.characters;
+    } else if (Array.isArray(value)) {
+        raw = value;
+    } else if (isRecord(value)) {
+        raw = [value];
+    } else {
+        return 'This file does not contain any characters.';
+    }
+    const entries = raw.map(toImportEntry).filter((entry): entry is ImportEntry => entry !== null);
+    return entries.length > 0 ? entries.slice(0, 64) : 'This file does not contain any characters.';
+};
+
+const SPRITE_STATE_LABEL: Record<string, string> = { sleepy: 'sleepy (offline strip)' };
+
+type FormState = {
+    id: string; displayName: string; role: string; tagline: string; description: string; accentColor: string; greeting: string;
+    systemPrompt: string; prompts: string; frames: string; fps: string; pingpong: string[]; enabled: boolean;
+};
+
+const formFrom = (agent: AgentInfo | null): FormState => ({
+    id: agent?.id ?? '',
+    displayName: agent?.displayName ?? '',
+    role: agent?.role ?? '',
+    tagline: agent?.tagline ?? '',
+    description: agent?.description ?? '',
+    accentColor: agent?.accentColor ?? '#3b82f6',
+    greeting: agent?.greeting ?? '',
+    systemPrompt: agent?.systemPrompt ?? '',
+    prompts: (agent?.suggestedPrompts ?? []).join('\n'),
+    frames: String(agent?.spriteConfig.frames ?? DEFAULT_SPRITE.frames),
+    fps: String(agent?.spriteConfig.fps ?? DEFAULT_SPRITE.fps),
+    pingpong: agent?.spriteConfig.pingpongStates ?? DEFAULT_SPRITE.pingpongStates,
+    enabled: agent?.enabled ?? true,
+});
+
+type Notice = { tone: 'ok' | 'error'; text: string };
+
+const CharacterForm = ({ base, agent, existingIds, onSaved, onCancel }: {
+    base: string;
+    agent: AgentInfo | null;
+    existingIds: readonly string[];
+    onSaved: (text: string) => void;
+    onCancel: () => void;
+}) => {
+    const creating = agent === null;
+    const [form, setForm] = useState<FormState>(() => formFrom(agent));
+    const [idTouched, setIdTouched] = useState(false);
+    const [files, setFiles] = useState<Partial<Record<AssetSlot, File>>>({});
+    const [removals, setRemovals] = useState<AssetSlot[]>([]);
+    const [busy, setBusy] = useState(false);
+    const [progress, setProgress] = useState('');
+    const [error, setError] = useState('');
+    const update = (patch: Partial<FormState>) => setForm(current => ({ ...current, ...patch }));
+
+    const generatedId = (name: string): string => {
+        const base0 = slugify(name);
+        let candidate = base0;
+        for (let n = 2; existingIds.includes(candidate) && n < 100; n += 1) candidate = `${base0.slice(0, 44)}-${n}`;
+        return candidate;
+    };
+
+    const save = async () => {
+        setError('');
+        const displayName = form.displayName.trim();
+        const id = creating ? (idTouched ? form.id.trim() : generatedId(displayName)) : agent.id;
+        if (!displayName) return setError('Give the character a display name.');
+        if (!AGENT_SLUG.test(id)) return setError('The ID must be 1-48 characters: lowercase letters, digits, "-" or "_".');
+        if (creating && existingIds.includes(id)) return setError('A character with this ID already exists. Edit it, or choose another ID.');
+        if (!HEX_COLOR.test(form.accentColor)) return setError('The accent colour must look like #3b82f6.');
+        const frames = Number(form.frames);
+        const fps = Number(form.fps);
+        if (!Number.isInteger(frames) || frames < 1 || frames > 64) return setError('Frames must be a whole number from 1 to 64.');
+        if (!Number.isInteger(fps) || fps < 1 || fps > 60) return setError('FPS must be a whole number from 1 to 60.');
+
+        const body = {
+            displayName,
+            role: form.role.trim(),
+            tagline: form.tagline.trim(),
+            description: form.description.trim(),
+            accentColor: form.accentColor,
+            greeting: form.greeting.trim(),
+            systemPrompt: form.systemPrompt,
+            suggestedPrompts: form.prompts.split('\n').map(line => line.trim()).filter(Boolean).slice(0, 8),
+            spriteConfig: { frames, fps, pingpongStates: form.pingpong },
+            enabled: form.enabled,
+        };
+        setBusy(true);
+        setProgress('Saving character…');
+        const saved = creating
+            ? await api(`${base}/agents`, { method: 'POST', body: { id, ...body } })
+            : await api(`${base}/agents/${enc(id)}`, { method: 'PUT', body });
+        if (!saved.ok) {
+            setBusy(false);
+            setProgress('');
+            return setError(errorCopy(errorCode(saved)));
+        }
+        const failures: string[] = [];
+        for (const slot of removals) {
+            if (files[slot]) continue;
+            setProgress(`Removing ${SLOT_LABEL[slot]}…`);
+            const removed = await api(`${base}/agents/${enc(id)}/assets/${slot}`, { method: 'DELETE' });
+            if (!removed.ok && removed.status !== 404) failures.push(`${slot}: ${errorCopy(errorCode(removed))}`);
+        }
+        for (const slot of ASSET_SLOTS) {
+            const file = files[slot];
+            if (!file) continue;
+            setProgress(`Uploading ${SLOT_LABEL[slot]}…`);
+            try {
+                const parsed = parseDataUrl(await blobToDataUrl(file));
+                if (!parsed) { failures.push(`${slot}: not a PNG, JPEG or WebP image.`); continue; }
+                const code = await uploadAsset(base, id, slot, parsed.mime, parsed.base64, (done, total) => setProgress(`Uploading ${SLOT_LABEL[slot]} (${done}/${total})…`));
+                if (code) failures.push(`${slot}: ${errorCopy(code)}`);
+            } catch {
+                failures.push(`${slot}: the file could not be read.`);
+            }
+        }
+        setBusy(false);
+        setProgress('');
+        if (failures.length > 0) {
+            setError(`Saved, but some images failed — ${failures.join(' · ')}`);
+            return;
+        }
+        onSaved(`${displayName} saved.`);
+    };
+
+    const row = (children: ReactNode) => <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(11rem, 1fr))', gap: 10 }}>{children}</div>;
+    const present = new Set(agent?.availableAssets ?? []);
+
+    return (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ fontSize: 15, fontWeight: 600 }}>{creating ? 'Add character' : `Edit ${agent.displayName}`}</div>
+            {row(<>
+                <FieldLabel label="Display name">
+                    <input style={inputStyle} value={form.displayName} maxLength={80} onChange={event => {
+                        const name = event.target.value;
+                        update({ displayName: name, ...(creating && !idTouched ? { id: generatedId(name) } : {}) });
+                    }} />
+                </FieldLabel>
+                <FieldLabel label="ID" hint={creating ? 'Lowercase slug, generated from the name.' : 'The ID cannot change.'}>
+                    <input
+                        style={inputStyle}
+                        value={form.id}
+                        readOnly={!creating}
+                        maxLength={48}
+                        spellCheck={false}
+                        onChange={event => { setIdTouched(true); update({ id: event.target.value.toLowerCase() }); }}
+                    />
+                </FieldLabel>
+            </>)}
+            {row(<>
+                <FieldLabel label="Role"><input style={inputStyle} value={form.role} maxLength={200} onChange={event => update({ role: event.target.value })} /></FieldLabel>
+                <FieldLabel label="Tagline"><input style={inputStyle} value={form.tagline} maxLength={300} onChange={event => update({ tagline: event.target.value })} /></FieldLabel>
+            </>)}
+            <FieldLabel label="Accent color">
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <input
+                        type="color"
+                        aria-label="Accent color picker"
+                        value={HEX_COLOR.test(form.accentColor) ? form.accentColor : '#3b82f6'}
+                        onChange={event => update({ accentColor: event.target.value })}
+                        style={{ width: 40, height: 34, padding: 0, border: `1px solid ${T.borderHi}`, borderRadius: 8, background: 'transparent' }}
+                    />
+                    <input style={{ ...inputStyle, maxWidth: 140 }} value={form.accentColor} maxLength={7} spellCheck={false} onChange={event => update({ accentColor: event.target.value })} />
+                </div>
+            </FieldLabel>
+            <FieldLabel label="Greeting"><textarea style={{ ...inputStyle, resize: 'vertical' }} rows={2} value={form.greeting} maxLength={1000} onChange={event => update({ greeting: event.target.value })} /></FieldLabel>
+            <FieldLabel label="System prompt" hint="Sent to the model as this character's instructions.">
+                <textarea style={{ ...inputStyle, resize: 'vertical' }} rows={5} value={form.systemPrompt} maxLength={8000} onChange={event => update({ systemPrompt: event.target.value })} />
+            </FieldLabel>
+            <FieldLabel label="Suggested prompts" hint="One per line (up to 8).">
+                <textarea style={{ ...inputStyle, resize: 'vertical' }} rows={3} value={form.prompts} onChange={event => update({ prompts: event.target.value })} />
+            </FieldLabel>
+            <FieldLabel label="Description (optional)"><textarea style={{ ...inputStyle, resize: 'vertical' }} rows={2} value={form.description} maxLength={2000} onChange={event => update({ description: event.target.value })} /></FieldLabel>
+
+            <fieldset style={{ border: `1px solid ${T.border}`, borderRadius: 12, padding: 12, margin: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <legend style={{ padding: '0 6px', fontSize: 12, fontWeight: 600, color: T.muted }}>Sprite animation</legend>
+                {row(<>
+                    <FieldLabel label="Frames per strip"><input style={inputStyle} inputMode="numeric" value={form.frames} onChange={event => update({ frames: event.target.value })} /></FieldLabel>
+                    <FieldLabel label="Frames per second"><input style={inputStyle} inputMode="numeric" value={form.fps} onChange={event => update({ fps: event.target.value })} /></FieldLabel>
+                </>)}
+                <div style={{ fontSize: 12.5, color: T.muted }}>
+                    <div style={{ fontWeight: 600, color: T.text, marginBottom: 4 }}>Ping-pong states (play forward, then back)</div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+                        {SPRITE_STATES.map(state => (
+                            <label key={state} style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                <input
+                                    type="checkbox"
+                                    checked={form.pingpong.includes(state)}
+                                    onChange={event => update({ pingpong: event.target.checked ? [...form.pingpong, state] : form.pingpong.filter(item => item !== state) })}
+                                />
+                                {SPRITE_STATE_LABEL[state] ?? state}
+                            </label>
+                        ))}
+                    </div>
+                </div>
+            </fieldset>
+
+            <fieldset style={{ border: `1px solid ${T.border}`, borderRadius: 12, padding: 12, margin: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <legend style={{ padding: '0 6px', fontSize: 12, fontWeight: 600, color: T.muted }}>Images (PNG, JPEG or WebP, up to 2.5 MB each)</legend>
+                <div style={{ fontSize: 12, color: T.dim }}>Strips are one row of equally sized frames (e.g. 9 × 256 px = 2304 × 256). With no images the character shows a monogram badge.</div>
+                {ASSET_SLOTS.map(slot => {
+                    const queued = files[slot];
+                    const removed = removals.includes(slot);
+                    return (
+                        <div key={slot} style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 13 }}>
+                            <span style={{ width: 120, fontWeight: 600 }}>{slot}</span>
+                            <input
+                                type="file"
+                                accept="image/png,image/jpeg,image/webp"
+                                aria-label={`${slot} image`}
+                                onChange={event => {
+                                    const file = event.target.files?.[0];
+                                    setFiles(current => {
+                                        const next = { ...current };
+                                        if (file) next[slot] = file; else delete next[slot];
+                                        return next;
+                                    });
+                                    if (file) setRemovals(current => current.filter(item => item !== slot));
+                                }}
+                                style={{ flex: 1, minWidth: 0, fontSize: 12, color: T.muted }}
+                            />
+                            <span style={{ fontSize: 11.5, color: queued ? T.warn : present.has(slot) && !removed ? T.ok : T.dim }}>
+                                {queued ? 'will upload' : present.has(slot) ? (removed ? 'will remove' : 'uploaded') : 'empty'}
+                            </span>
+                            {present.has(slot) && !queued ? (
+                                <button type="button" className="app-secondary-button" onClick={() => setRemovals(current => (removed ? current.filter(item => item !== slot) : [...current, slot]))} style={{ padding: '2px 8px', fontSize: 12 }}>
+                                    {removed ? 'Keep' : 'Remove'}
+                                </button>
+                            ) : null}
+                        </div>
+                    );
+                })}
+            </fieldset>
+
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                <input type="checkbox" checked={form.enabled} onChange={event => update({ enabled: event.target.checked })} /> Enabled (shown in the workspace, overlay and dashboard)
+            </label>
+
+            {error ? <div role="alert" style={{ fontSize: 13, color: '#fca5a5' }}>{error}</div> : null}
+            {progress ? <div role="status" className="sai-pulse" style={{ fontSize: 13, color: T.muted }}>{progress}</div> : null}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="button" className="app-secondary-button app-touch-target" disabled={busy} onClick={onCancel}>Cancel</button>
+                <button type="button" className="app-primary-button app-touch-target" disabled={busy} onClick={() => void save()}>{creating ? 'Create character' : 'Save changes'}</button>
+            </div>
+        </div>
+    );
+};
+
+const CharacterManager = ({ base, onChanged }: { base: string; onChanged: () => Promise<unknown> }) => {
+    const [items, setItems] = useState<AgentInfo[]>([]);
+    const [loading, setLoading] = useState(true);
+    const [editing, setEditing] = useState<AgentInfo | 'new' | null>(null);
+    const [busy, setBusy] = useState(false);
+    const [progress, setProgress] = useState('');
+    const [notice, setNotice] = useState<Notice | null>(null);
+    const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+    const fileInput = useRef<HTMLInputElement | null>(null);
+
+    const load = useCallback(async () => {
+        const result = await api(`${base}/agents`);
+        if (result.ok) setItems(parseAgentList(result.body));
+        else setNotice({ tone: 'error', text: errorCopy(errorCode(result)) });
+        setLoading(false);
+    }, [base]);
+    useEffect(() => { void load(); }, [load]);
+
+    const changed = async () => {
+        await load();
+        await onChanged();
+    };
+
+    const toggle = async (item: AgentInfo) => {
+        setBusy(true);
+        const result = await api(`${base}/agents/${enc(item.id)}`, { method: 'PUT', body: { enabled: !item.enabled } });
+        setBusy(false);
+        if (!result.ok) setNotice({ tone: 'error', text: errorCopy(errorCode(result)) });
+        await changed();
+    };
+
+    const remove = async (item: AgentInfo) => {
+        if (confirmDelete !== item.id) {
+            setConfirmDelete(item.id);
+            return;
+        }
+        setConfirmDelete(null);
+        setBusy(true);
+        const result = await api(`${base}/agents/${enc(item.id)}`, { method: 'DELETE' });
+        setBusy(false);
+        setNotice(result.ok || result.status === 404 ? { tone: 'ok', text: `${item.displayName} deleted.` } : { tone: 'error', text: errorCopy(errorCode(result)) });
+        await changed();
+    };
+
+    const exportSome = async (list: readonly AgentInfo[], filename: string) => {
+        if (list.length === 0) return;
+        setBusy(true);
+        setNotice(null);
+        try {
+            const characters: PackCharacter[] = [];
+            const missingAssets: string[] = [];
+            for (const [index, agent] of list.entries()) {
+                characters.push(await exportCharacter(
+                    base,
+                    agent,
+                    slot => setProgress(`Exporting ${index + 1}/${list.length}: ${agent.displayName} — ${slot}…`),
+                    slot => missingAssets.push(`${agent.displayName}/${slot}`),
+                ));
+            }
+            downloadJson(filename, { format: PACK_FORMAT, version: PACK_VERSION, characters });
+            setNotice(missingAssets.length === 0
+                ? { tone: 'ok', text: `Exported ${list.length} character${list.length === 1 ? '' : 's'} to ${filename}.` }
+                : { tone: 'error', text: `Exported ${list.length} character${list.length === 1 ? '' : 's'} with ${missingAssets.length} missing image(s): ${missingAssets.slice(0, 4).join(', ')}${missingAssets.length > 4 ? '…' : ''}` });
+        } catch {
+            setNotice({ tone: 'error', text: 'The export failed. Try again.' });
+        }
+        setProgress('');
+        setBusy(false);
+    };
+
+    const importPack = async (file: File) => {
+        setBusy(true);
+        setNotice(null);
+        let entries: ImportEntry[] | string;
+        try {
+            setProgress(`Reading ${file.name}…`);
+            entries = packEntries(JSON.parse(await readFileText(file)));
+        } catch {
+            entries = 'That file is not valid JSON.';
+        }
+        if (typeof entries === 'string') {
+            setNotice({ tone: 'error', text: entries });
+            setProgress('');
+            setBusy(false);
+            return;
+        }
+        const failures: string[] = [];
+        let characters = 0;
+        let images = 0;
+        for (const [index, entry] of entries.entries()) {
+            const where = `Importing ${index + 1}/${entries.length}: ${entry.name}`;
+            setProgress(`${where} — saving character…`);
+            const saved = await api(`${base}/agents`, { method: 'POST', body: entry.body });
+            if (!saved.ok) {
+                failures.push(`${entry.name}: ${errorCopy(errorCode(saved))}`);
+                continue;
+            }
+            characters += 1;
+            for (const [slot, asset] of entry.assets) {
+                setProgress(`${where} — uploading ${SLOT_LABEL[slot]}…`);
+                const code = await uploadAsset(base, entry.id, slot, asset.mime, asset.base64, (done, total) => {
+                    if (total > 1) setProgress(`${where} — uploading ${SLOT_LABEL[slot]} (chunk ${done}/${total})…`);
+                });
+                if (code) failures.push(`${entry.name} (${slot}): ${errorCopy(code)}`);
+                else images += 1;
+            }
+        }
+        setProgress('');
+        setBusy(false);
+        setNotice(failures.length === 0
+            ? { tone: 'ok', text: `Imported ${characters} character${characters === 1 ? '' : 's'} and ${images} image${images === 1 ? '' : 's'}.` }
+            : { tone: 'error', text: `Imported ${characters} character(s) and ${images} image(s). ${failures.length} problem(s): ${failures.slice(0, 4).join(' · ')}` });
+        await changed();
+    };
+
+    if (editing !== null) {
+        return (
+            <CharacterForm
+                base={base}
+                agent={editing === 'new' ? null : editing}
+                existingIds={items.map(item => item.id)}
+                onCancel={() => setEditing(null)}
+                onSaved={text => {
+                    setEditing(null);
+                    setNotice({ tone: 'ok', text });
+                    void changed();
+                }}
+            />
+        );
+    }
+
+    return (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ fontSize: 12.5, color: T.muted, lineHeight: 1.5 }}>
+                No characters are bundled with this plugin. Without any, Sidecar AI shows one generic Assistant. Add characters here or import a
+                portable <code>.json</code> pack — they appear in the workspace, the floating overlay and the dashboard.
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                <button type="button" className="app-primary-button app-touch-target" disabled={busy} onClick={() => setEditing('new')} style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <Icon path={ICON.plus} size={14} /> Add Character
+                </button>
+                <button type="button" className="app-secondary-button app-touch-target" disabled={busy} onClick={() => fileInput.current?.click()}>Import Pack (.json)</button>
+                <button type="button" className="app-secondary-button app-touch-target" disabled={busy || items.length === 0} onClick={() => void exportSome(items, 'sidecar-ai-characters.json')}>Export All (.json)</button>
+                <input
+                    ref={fileInput}
+                    type="file"
+                    accept="application/json,.json"
+                    aria-label="Import character pack"
+                    style={{ display: 'none' }}
+                    onChange={event => {
+                        const file = event.target.files?.[0];
+                        event.target.value = '';
+                        if (file) void importPack(file);
+                    }}
+                />
+            </div>
+
+            {progress ? <div role="status" className="sai-pulse" style={{ fontSize: 13, color: T.muted }}>{progress}</div> : null}
+            {notice ? <div role="status" style={{ fontSize: 13, color: notice.tone === 'ok' ? '#6ee7b7' : '#fca5a5', overflowWrap: 'anywhere' }}>{notice.text}</div> : null}
+
+            {loading ? <p style={{ margin: 0, fontSize: 13, color: T.muted }}>Loading characters…</p> : null}
+            {!loading && items.length === 0 ? (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: 12, border: `1px dashed ${T.borderHi}`, borderRadius: 12 }}>
+                    <AgentAvatar agent={FALLBACK_AGENT} size={44} />
+                    <div style={{ fontSize: 13, color: T.muted }}>
+                        <div style={{ color: T.text, fontWeight: 600 }}>Assistant <span style={{ fontWeight: 400 }}>(built-in)</span></div>
+                        No custom characters yet. This generic assistant is used until you add one.
+                    </div>
+                </div>
+            ) : null}
+            <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {items.map(item => (
+                    <li key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: 10, border: `1px solid ${T.border}`, borderRadius: 12, opacity: item.enabled ? 1 : 0.7 }}>
+                        <AgentAvatar agent={item} size={44} />
+                        <div style={{ minWidth: 0, flex: '1 1 10rem' }}>
+                            <div style={{ fontSize: 14, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
+                                <span style={{ width: 8, height: 8, borderRadius: '50%', background: item.accentColor }} />
+                                {item.displayName}
+                                <span style={{ fontSize: 11, fontWeight: 400, color: T.dim }}>{item.id}</span>
+                            </div>
+                            <div style={{ fontSize: 12, color: T.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.role || item.tagline || 'No role set'}</div>
+                        </div>
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12.5, color: T.muted }}>
+                            <input type="checkbox" checked={item.enabled} disabled={busy} onChange={() => void toggle(item)} aria-label={`Enable ${item.displayName}`} /> Enabled
+                        </label>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            <button type="button" className="app-secondary-button" disabled={busy} onClick={() => setEditing(item)} style={{ padding: '3px 10px', fontSize: 12.5 }}>Edit</button>
+                            <button type="button" className="app-secondary-button" disabled={busy} onClick={() => void exportSome([item], `${item.id}.sidecar-agents.json`)} style={{ padding: '3px 10px', fontSize: 12.5 }}>Export</button>
+                            <button type="button" className="app-danger-button" disabled={busy} onClick={() => void remove(item)} style={{ padding: '3px 10px', fontSize: 12.5 }}>
+                                {confirmDelete === item.id ? 'Confirm delete' : 'Delete'}
+                            </button>
+                        </div>
+                    </li>
+                ))}
+            </ul>
+        </div>
+    );
+};
+
+type SettingsProps = {
+    base: string;
+    config: ConfigView;
+    status: Status | null;
+    onClose: () => void;
+    onSaved: (config: ConfigView) => void;
+    onRefresh: () => Promise<Status | null>;
+    onAgentsChanged: () => Promise<unknown>;
+};
+
+/** Administrator-only (`manage_settings`): the host rejects `config` for everyone else, so this never even opens for them. */
+const SettingsModal = ({ base, config, status, onClose, onSaved, onRefresh, onAgentsChanged }: SettingsProps) => {
+    const [tab, setTab] = useState<'backend' | 'characters'>('backend');
+    const [url, setUrl] = useState(config.sidecarAiBaseUrl ?? '');
+    const [keyId, setKeyId] = useState(config.sidecarAiKeyId ?? '');
+    const [secret, setSecret] = useState('');
+    const [orKey, setOrKey] = useState('');
+    const [model, setModel] = useState(config.model ?? '');
+    const [busy, setBusy] = useState(false);
+    const [message, setMessage] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+
+    useEffect(() => {
+        const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose(); };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, [onClose]);
+
+    const put = async (body: Record<string, unknown>): Promise<boolean> => {
+        setBusy(true);
+        const result = await api(`${base}/config`, { method: 'PUT', body });
+        setBusy(false);
+        const parsed = result.ok ? parseConfig(result.body) : null;
+        if (!parsed) {
+            setMessage({ tone: 'error', text: errorCopy(errorCode(result)) });
+            return false;
+        }
+        onSaved(parsed);
+        return true;
+    };
+
+    const describe = (next: Status | null): { tone: 'ok' | 'error'; text: string } => {
+        if (!next) return { tone: 'error', text: 'Could not read the status.' };
+        if (next.mode === 'sidecar_ai') {
+            return next.backend?.ready
+                ? { tone: 'ok', text: `Sidecar AI backend is ready${next.backend.defaultModel ? ` (default model ${next.backend.defaultModel})` : ''}.` }
+                : { tone: 'error', text: 'The Sidecar AI backend did not answer as ready. Check the URL, key id and secret.' };
+        }
+        if (next.mode === 'openrouter') return { tone: 'ok', text: 'OpenRouter direct is active.' };
+        return { tone: 'error', text: 'Nothing is configured yet.' };
+    };
+
+    const save = async () => {
+        const body: Record<string, unknown> = {};
+        if (url.trim() !== (config.sidecarAiBaseUrl ?? '')) body.sidecarAiBaseUrl = url.trim();
+        if (keyId.trim() !== (config.sidecarAiKeyId ?? '')) body.sidecarAiKeyId = keyId.trim();
+        if (secret.trim()) body.sidecarAiSecret = secret.trim();
+        if (orKey.trim()) body.openrouterApiKey = orKey.trim();
+        if (model.trim() !== (config.model ?? '')) body.model = model.trim();
+        if (Object.keys(body).length === 0) {
+            setMessage({ tone: 'ok', text: 'Nothing changed.' });
+            return;
+        }
+        if (await put(body)) {
+            setSecret('');
+            setOrKey('');
+            setMessage(describe(await onRefresh()));
+        }
+    };
+
+    const test = async () => {
+        setBusy(true);
+        const next = await onRefresh();
+        setBusy(false);
+        setMessage(describe(next));
+    };
+
+    const clear = async (body: Record<string, unknown>, text: string) => {
+        if (await put(body)) {
+            setMessage({ tone: 'ok', text });
+            await onRefresh();
+        }
+    };
+
+    return (
+        <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Sidecar AI settings"
+            onClick={event => { if (event.target === event.currentTarget) onClose(); }}
+            style={{ position: 'fixed', inset: 0, zIndex: 80, background: 'rgba(0,0,0,.65)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}
+        >
+            <div className="sai-pop sai-scroll" style={{ width: 'min(46rem, 100%)', maxHeight: '90vh', overflowY: 'auto', background: T.card, border: `1px solid ${T.borderHi}`, borderRadius: 16, padding: 20, color: T.text, display: 'flex', flexDirection: 'column', gap: 16 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <div style={{ fontSize: 17, fontWeight: 600 }}>Sidecar AI settings</div>
+                    <button type="button" onClick={onClose} aria-label="Close" style={{ background: 'transparent', border: 0, color: T.muted, cursor: 'pointer' }}><Icon path={ICON.close} /></button>
+                </div>
+
+                <div role="tablist" aria-label="Settings sections" style={{ display: 'flex', gap: 6, borderBottom: `1px solid ${T.border}` }}>
+                    {([['backend', 'Backend & Models'], ['characters', 'Characters']] as const).map(([id, label]) => (
+                        <button
+                            key={id}
+                            type="button"
+                            role="tab"
+                            aria-selected={tab === id}
+                            onClick={() => setTab(id)}
+                            style={{
+                                padding: '7px 12px', cursor: 'pointer', background: 'transparent', color: tab === id ? T.text : T.muted, fontSize: 13.5, fontWeight: 600,
+                                border: 0, borderBottom: `2px solid ${tab === id ? '#60a5fa' : 'transparent'}`, marginBottom: -1,
+                            }}
+                        >
+                            {label}
+                        </button>
+                    ))}
+                </div>
+
+                {tab === 'characters' ? <CharacterManager base={base} onChanged={onAgentsChanged} /> : (<>
+                <fieldset style={{ border: `1px solid ${T.border}`, borderRadius: 12, padding: 14, margin: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <legend style={{ padding: '0 6px', fontSize: 12, fontWeight: 600, color: T.muted }}>Sidecar AI backend (preferred)</legend>
+                    <FieldLabel label="Base URL" hint="https://… (http only for localhost).">
+                        <input style={inputStyle} value={url} onChange={event => setUrl(event.target.value)} placeholder="https://ai.example.com" autoComplete="off" spellCheck={false} />
+                    </FieldLabel>
+                    <FieldLabel label="Key ID">
+                        <input style={inputStyle} value={keyId} onChange={event => setKeyId(event.target.value)} autoComplete="off" spellCheck={false} />
+                    </FieldLabel>
+                    <FieldLabel label="Secret" hint={config.hasSidecarAiSecret ? 'A secret is saved. Leave blank to keep it.' : 'Used to sign requests; never shown again.'}>
+                        <input style={inputStyle} type="password" value={secret} onChange={event => setSecret(event.target.value)} placeholder={config.hasSidecarAiSecret ? '•••••••• saved' : ''} autoComplete="new-password" />
+                    </FieldLabel>
+                    <div>
+                        <button type="button" className="app-danger-button app-touch-target" disabled={busy} onClick={() => void clear({ clearSidecarAi: true }, 'Sidecar AI backend settings removed.')}>Remove backend</button>
+                    </div>
+                </fieldset>
+
+                <fieldset style={{ border: `1px solid ${T.border}`, borderRadius: 12, padding: 14, margin: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <legend style={{ padding: '0 6px', fontSize: 12, fontWeight: 600, color: T.muted }}>OpenRouter direct (fallback)</legend>
+                    <FieldLabel label="API key" hint={config.hasOpenRouterKey ? 'A key is saved. Leave blank to keep it.' : 'Used only while no Sidecar AI backend is configured.'}>
+                        <input style={inputStyle} type="password" value={orKey} onChange={event => setOrKey(event.target.value)} placeholder={config.hasOpenRouterKey ? '•••••••• saved' : 'sk-or-v1-…'} autoComplete="new-password" />
+                    </FieldLabel>
+                    <FieldLabel label="Model" hint={status?.backend?.allowedModels.length ? `Backend models: ${status.backend.allowedModels.slice(0, 6).join(', ')}` : 'e.g. openai/gpt-4o-mini. Also sent to the backend when set.'}>
+                        <input style={inputStyle} value={model} onChange={event => setModel(event.target.value)} placeholder="openai/gpt-4o-mini" autoComplete="off" spellCheck={false} />
+                    </FieldLabel>
+                    <div>
+                        <button type="button" className="app-danger-button app-touch-target" disabled={busy || !config.hasOpenRouterKey} onClick={() => void clear({ clearApiKey: true }, 'OpenRouter key removed.')}>Remove key</button>
+                    </div>
+                </fieldset>
+
+                {message ? (
+                    <div role="status" style={{ fontSize: 13, color: message.tone === 'ok' ? '#6ee7b7' : '#fca5a5' }}>{message.text}</div>
+                ) : null}
+
+                <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'flex-end', gap: 8 }}>
+                    <button type="button" className="app-secondary-button app-touch-target" disabled={busy} onClick={() => void test()}>Test / Refresh status</button>
+                    <button type="button" className="app-primary-button app-touch-target" disabled={busy} onClick={() => void save()}>Save &amp; test</button>
+                </div>
+                </>)}
+            </div>
+        </div>
+    );
+};
+
+export const AiWorkspace = ({ apiBase }: PageProps) => {
+    const base = safeBase(apiBase);
+    const narrow = useNarrow();
+    const [chosenId, setChosenId] = useState<AgentId>(() => store.get(AGENT_KEY) ?? FALLBACK_ID);
+    const { roster, lookup, refresh: refreshAgents } = useAgents(base);
+    const agent = activeAgent(roster, chosenId);
+    const agentId = agent.id;
+    const [threads, setThreads] = useState<Thread[]>([]);
+    const [listState, setListState] = useState<'loading' | 'ready' | 'error'>('loading');
+    const [draft, setDraft] = useState('');
+    const [flags, setFlags] = useState<ContextFlags>({ tickets: false, kb: false, contacts: false });
+    const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+    const [notice, setNotice] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+    const [config, setConfig] = useState<ConfigView | null>(null);
+    const [settingsOpen, setSettingsOpen] = useState(false);
+    const [importing, setImporting] = useState(false);
+    const { status, loading, refresh } = useStatus(base);
+
+    const loadThreads = useCallback(async (): Promise<Thread[]> => {
+        const result = await api(`${base}/threads`);
+        if (!result.ok) {
+            setListState('error');
+            return [];
+        }
+        const items = parseThreadList(result.body);
+        setThreads(items);
+        setListState('ready');
+        return items;
+    }, [base]);
+
+    const conversation = useConversation(base, () => { void loadThreads(); });
+    const { open: openThread, reset, thread } = conversation;
+
+    // First paint: the user's conversations with the newest one open, and whether this user may configure the plugin.
     useEffect(() => {
         let cancelled = false;
         void (async () => {
             const items = await loadThreads();
             if (cancelled || items.length === 0) return;
-            await openThread(items[0].id);
+            if (await openThread(items[0].id)) setChosenId(items[0].agent_id);
         })();
+        void api(`${base}/config`).then(result => {
+            if (!cancelled && result.ok) setConfig(parseConfig(result.body));
+        });
         return () => { cancelled = true; };
-    }, [loadThreads, openThread]);
+    }, [base, loadThreads, openThread]);
 
-    // `subpath` is the host's normalized path below `/p/plugin.ai`; echoed so the page can declare routes.
-    useEffect(() => {
-        setSubpathLabel(typeof subpath === 'string' ? subpath : '');
-    }, [subpath]);
+    // A thread created by the first message must show up in the rail straight away.
+    const threadId = thread?.id ?? null;
+    useEffect(() => { if (threadId) void loadThreads(); }, [threadId, loadThreads]);
 
-    // Keep the newest turn in view as the transcript grows and while the assistant is thinking.
-    useEffect(() => {
-        const node = transcriptEndRef.current?.parentElement;
-        if (node) node.scrollTop = node.scrollHeight;
-    }, [detail?.thread.id, detail?.messages, threadLoading]);
+    const configured = status ? status.mode !== 'unconfigured' : null;
+    const avatarState = deriveAvatarState({ configured, phase: conversation.phase, activity: conversation.activity, error: conversation.error, flash: conversation.flash });
+    const busy = conversation.phase === 'running' || conversation.phase === 'sending';
 
-    const loadConfig = useCallback(async () => {
-        setConfigState('loading');
-        setConfigError(null);
-        try {
-            const body = await call(`${base}/config`);
-            const record = isRecord(body) ? body : {};
-            if (typeof record.error === 'string') {
-                setConfigError(errorCopy(record.error));
-                setConfigState('error');
-                return;
-            }
-            setConfig({ hasApiKey: record.hasApiKey === true });
-            setConfigState('ready');
-        } catch {
-            setConfigError(ERROR_COPY.unavailable);
-            setConfigState('error');
-        }
-    }, [base]);
-
-    const toggleConfig = () => {
-        const next = !configOpen;
-        setConfigOpen(next);
-        if (!next) setApiKeyDraft('');
-        if (next && (configState === 'idle' || configState === 'error')) void loadConfig();
+    const chooseAgent = (next: AgentId) => {
+        setChosenId(next);
+        store.set(AGENT_KEY, next);
+        if (thread && thread.agent_id !== next) reset();
     };
 
-    const saveConfig = async () => {
-        const apiKey = apiKeyDraft.trim();
-        if (busy || configState !== 'ready' || apiKey.length === 0) return;
-        setPending('config');
-        setConfigError(null);
-        try {
-            const body = await call(`${base}/config`, { method: 'PUT', body: JSON.stringify({ apiKey }) });
-            const record = isRecord(body) ? body : {};
-            if (typeof record.error === 'string') {
-                setConfigError(errorCopy(record.error));
-                return;
-            }
-            setApiKeyDraft('');
-            setConfig({ hasApiKey: true });
-            setConfigState('ready');
-            setError(null);
-            setNotice('OpenRouter key saved. New messages will use it.');
-        } catch {
-            setConfigError(ERROR_COPY.unavailable);
-        } finally {
-            setPending(null);
-        }
+    const newThread = () => {
+        reset();
+        setDraft('');
+        setConfirmDelete(null);
     };
 
-    const createThread = async () => {
-        const model = (modelChoice === CUSTOM_MODEL ? customModel.trim() : modelChoice);
-        if (!MODEL_ID.test(model)) {
-            setError('Use a model id like "vendor/model" before creating the conversation.');
+    const pickThread = (item: Thread) => {
+        setConfirmDelete(null);
+        setNotice(null);
+        setChosenId(item.agent_id);
+        if (roster.some(entry => entry.id === item.agent_id)) store.set(AGENT_KEY, item.agent_id);
+        void openThread(item.id);
+    };
+
+    const removeThread = async (item: Thread) => {
+        if (confirmDelete !== item.id) {
+            setConfirmDelete(item.id);
             return;
         }
-        setPending('create');
-        setError(null);
-        setNotice(null);
-        try {
-            const body = await call(`${base}/threads`, { method: 'POST', body: JSON.stringify({ model }) });
-            const record = isRecord(body) ? body : {};
-            if (typeof record.error === 'string') {
-                setError(errorCopy(record.error));
-                return;
-            }
-            const created = parseThread(record.item);
-            if (!created) {
-                setError(ERROR_COPY.unavailable);
-                return;
-            }
-            setThreads(current => [created, ...current.filter(thread => thread.id !== created.id)]);
-            setListState('ready');
-            setDraft('');
-            setDetail({ thread: created, messages: [] });
-            setSelectedId(created.id);
-            setConfirmDeleteId(null);
-            setNotice('New conversation ready — write the first message below.');
-            requestAnimationFrame(() => composerRef.current?.focus());
-        } catch {
-            setError(ERROR_COPY.unavailable);
-        } finally {
-            setPending(null);
+        setConfirmDelete(null);
+        const result = await api(`${base}/threads/${enc(item.id)}`, { method: 'DELETE' });
+        if (!result.ok && result.status !== 404) {
+            setNotice({ tone: 'error', text: errorCopy(errorCode(result)) });
+            return;
         }
+        if (thread?.id === item.id) reset();
+        void loadThreads();
     };
 
-    const sendMessage = async () => {
-        const threadId = detail?.thread.id;
-        const content = draft.trim().slice(0, MAX_PROMPT);
-        if (!threadId || threadId !== selectedId || content.length === 0 || busy) return;
-
-        const optimisticId = `local-${Date.now()}`;
-        setPending('send');
-        setError(null);
+    const send = (text: string) => {
+        if (!text.trim() || busy) return;
+        setDraft('');
         setNotice(null);
-        setDetail(current => (current && current.thread.id === threadId
-            ? {
-                thread: current.thread,
-                messages: [
-                    ...current.messages,
-                    {
-                        id: optimisticId,
-                        thread_id: threadId,
-                        role: 'user',
-                        content,
-                        created_at: new Date().toISOString(),
-                        local: true,
-                    },
-                ],
-            }
-            : current));
-
-        try {
-            const body = await call(`${base}/threads/${encodeURIComponent(threadId)}/messages`, {
-                method: 'POST',
-                body: JSON.stringify({ content }),
-            });
-            const record = isRecord(body) ? body : {};
-            const userMessage = parseMessage(record.userMessage);
-            const assistantMessage = parseMessage(record.assistantMessage);
-            const nextThread = parseThread(record.thread);
-
-            if (typeof record.error === 'string') {
-                setError(errorCopy(record.error));
-                setDetail(current => {
-                    if (!current || current.thread.id !== threadId) return current;
-                    const kept = current.messages.filter(message => !message.local);
-                    // The user's turn is stored even when the model could not answer: keep it visible.
-                    return { thread: current.thread, messages: userMessage ? [...kept, userMessage] : kept };
-                });
-            } else if (userMessage && assistantMessage) {
-                setDetail(current => {
-                    if (!current || current.thread.id !== threadId) return current;
-                    return {
-                        thread: nextThread ?? current.thread,
-                        messages: [...current.messages.filter(message => !message.local), userMessage, assistantMessage],
-                    };
-                });
-            } else {
-                await openThread(threadId);
-            }
-
-            if (userMessage) {
-                drafts.current.delete(threadId);
-                setDraft('');
-            }
-            await loadThreads();
-        } catch {
-            setError(ERROR_COPY.unavailable);
-            setDetail(current => (current && current.thread.id === threadId
-                ? { thread: current.thread, messages: current.messages.filter(message => !message.local) }
-                : current));
-        } finally {
-            setPending(null);
-        }
-    };
-
-    const removeThread = async (id: string) => {
-        setPending(`delete:${id}`);
-        setError(null);
-        setNotice(null);
-        try {
-            const body = await call(`${base}/threads/${encodeURIComponent(id)}`, { method: 'DELETE' });
-            const record = isRecord(body) ? body : {};
-            if (typeof record.error === 'string') {
-                setError(errorCopy(record.error));
-                return;
-            }
-            drafts.current.delete(id);
-            setConfirmDeleteId(null);
-            setDetail(current => (current && current.thread.id === id ? null : current));
-            setSelectedId(current => (current === id ? null : current));
-            const items = await loadThreads();
-            const first = items[0];
-            if (first) await openThread(first.id);
-            setNotice('Conversation deleted.');
-        } catch {
-            setError(ERROR_COPY.unavailable);
-        } finally {
-            setPending(null);
-        }
+        void conversation.send(text, { agentId, includeContext: flags });
     };
 
     const importLegacy = async () => {
-        setPending('import');
-        setError(null);
+        setImporting(true);
         setNotice(null);
-        try {
-            const body = await call(`${base}/import-legacy`, { method: 'POST', body: JSON.stringify({}) });
-            const record = isRecord(body) ? body : {};
-            if (typeof record.error === 'string') {
-                setError(errorCopy(record.error));
-                return;
-            }
-            const importedThreads = numberOr(record.importedThreads, 0);
-            const importedMessages = numberOr(record.importedMessages, 0);
-            const summary = importedThreads === 0 && importedMessages === 0
-                ? 'Nothing new to import — your legacy conversations are already here.'
-                : `Imported ${importedThreads} conversation${importedThreads === 1 ? '' : 's'} and ${importedMessages} message${importedMessages === 1 ? '' : 's'}.`;
-
-            const items = await loadThreads();
-            const first = items[0];
-            if (first) await openThread(first.id);
-            setNotice(summary);
-        } catch {
-            setError(ERROR_COPY.unavailable);
-        } finally {
-            setPending(null);
+        const result = await api(`${base}/import-legacy`, { method: 'POST', body: {} });
+        setImporting(false);
+        if (result.ok && isRecord(result.body)) {
+            setNotice({ tone: 'ok', text: `Imported ${Number(result.body.importedThreads) || 0} conversation(s) and ${Number(result.body.importedMessages) || 0} message(s).` });
+            void loadThreads();
+        } else {
+            setNotice({ tone: 'error', text: errorCopy(errorCode(result)) });
         }
     };
 
-    const activeThread = detail?.thread ?? null;
-    const messages = detail?.messages ?? [];
-    const customModelValid = MODEL_ID.test(customModel.trim());
-    const configuredModel = modelChoice === CUSTOM_MODEL ? customModel.trim() : modelChoice;
+    const showEmpty = conversation.messages.length === 0 && conversation.phase !== 'loading' && !busy;
 
     return (
-        <div style={{ overflowWrap: 'anywhere' }} className="min-w-0 space-y-4" data-plugin-extension="ai-home" data-ai-subpath={subpathLabel}>
-            {/* ------------------------------ action row ------------------------------ */}
-            <div data-requires-write className="flex flex-wrap items-center justify-end gap-2">
-                <button
-                    type="button"
-                    onClick={() => { void importLegacy(); }}
-                    disabled={busy}
-                    data-requires-write
-                    data-ai-import
-                    className="app-secondary-button app-touch-target shrink-0"
-                    title="Copy your legacy AI conversations into this plugin (safe to run more than once)"
-                >
-                    <DownloadIcon className="h-3.5 w-3.5" />
-                    {pending === 'import' ? 'Importing…' : 'Import legacy'}
-                </button>
-                <button
-                    type="button"
-                    onClick={toggleConfig}
-                    disabled={pending === 'config'}
-                    aria-expanded={configOpen}
-                    aria-controls="ai-config-panel"
-                    data-requires-write
-                    data-ai-config-toggle
-                    className="app-secondary-button app-touch-target shrink-0"
-                    title="OpenRouter key configuration (administrators)"
-                >
-                    <KeyIcon className="h-3.5 w-3.5" />
-                    AI settings
-                </button>
-            </div>
+        <div style={{ color: T.text, display: 'grid', gridTemplateColumns: narrow ? 'minmax(0,1fr)' : 'minmax(230px, 290px) minmax(0,1fr)', gap: 16, alignItems: 'stretch' }}>
+            <GlobalStyle />
 
-            {error && (
-                <p
-                    role="alert"
-                    data-ai-error
-                    className="rounded-lg border border-red-900/60 bg-red-950/40 px-3 py-2 text-sm leading-5 text-red-300"
-                >
-                    {error}
-                </p>
-            )}
-            {notice && !error && (
-                <p
-                    role="status"
-                    data-ai-notice
-                    className="rounded-lg border border-emerald-900 bg-emerald-950/60 px-3 py-2 text-sm leading-5 text-emerald-300"
-                >
-                    {notice}
-                </p>
-            )}
-
-                        {/* ----------------------------- admin config ----------------------------- */}
-            {configOpen && (
-                <section data-requires-write
-                    id="ai-config-panel"
-                    data-ai-config
-                    className="app-panel-muted flex flex-col gap-2 p-4"
-                >
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="min-w-0">
-                            <p className="text-sm font-semibold text-zinc-100">OpenRouter API key</p>
-                            <p className="mt-0.5 text-xs leading-5 text-zinc-400">
-                                Administrators only. The key is stored server-side by Sidecar and never sent back to this
-                                page — the browser only ever learns whether one is configured.
-                            </p>
-                        </div>
-                        {configState === 'loading' ? (
-                            <span role="status" className="text-xs text-zinc-400" data-ai-config-loading>Checking…</span>
-                        ) : config ? (
-                            <span
-                                data-ai-config-state={config.hasApiKey ? 'configured' : 'missing'}
-                                className={`inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-xs font-medium ${
-                                    config.hasApiKey
-                                        ? 'border-emerald-900 bg-emerald-950/60 text-emerald-300'
-                                        : 'border-amber-900/60 bg-amber-950/40 text-amber-300'
-                                }`}
+            {/* Left rail: characters + threads */}
+            <aside className="app-panel" style={{ display: 'flex', flexDirection: 'column', minWidth: 0, maxHeight: narrow ? '26rem' : 'calc(100vh - 9rem)', minHeight: narrow ? undefined : 520, overflow: 'hidden' }}>
+                <div style={{ padding: 12, borderBottom: `1px solid ${T.border}`, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ fontSize: 11, fontWeight: 600, letterSpacing: '.06em', textTransform: 'uppercase', color: T.muted }}>Characters</div>
+                    <div style={{ display: 'grid', gridTemplateColumns: narrow ? 'repeat(3, minmax(0,1fr))' : 'minmax(0,1fr)', gap: 4 }}>
+                        {roster.map(item => (
+                            <button
+                                key={item.id}
+                                type="button"
+                                aria-pressed={item.id === agentId}
+                                onClick={() => chooseAgent(item.id)}
+                                style={{
+                                    display: 'flex', alignItems: 'center', gap: 8, padding: '4px 8px 4px 4px', borderRadius: 12, cursor: 'pointer', textAlign: 'left', color: T.text,
+                                    background: item.id === agentId ? `${item.accentColor}26` : 'transparent', border: `1px solid ${item.id === agentId ? item.accentColor : 'transparent'}`,
+                                }}
                             >
-                                {config.hasApiKey ? 'Key configured' : 'No key yet'}
-                            </span>
+                                <AgentAvatar agent={item} state={configured === false ? 'offline' : item.id === agentId ? avatarState : 'idle'} size={narrow ? 32 : 40} />
+                                <span style={{ minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13.5, fontWeight: 600 }}>
+                                        <span style={{ width: 8, height: 8, borderRadius: '50%', background: item.accentColor, flexShrink: 0 }} />
+                                        {item.displayName}
+                                    </span>
+                                    {narrow ? null : <span style={{ fontSize: 11, color: T.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.role}</span>}
+                                </span>
+                            </button>
+                        ))}
+                    </div>
+                </div>
+
+                <div style={{ padding: '10px 12px 6px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <div style={{ fontSize: 11, fontWeight: 600, letterSpacing: '.06em', textTransform: 'uppercase', color: T.muted }}>Threads</div>
+                    <button type="button" className="app-primary-button app-touch-target" onClick={newThread} style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        <Icon path={ICON.plus} size={14} /> New thread
+                    </button>
+                </div>
+
+                <div className="sai-scroll" style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 8px 8px' }}>
+                    {listState === 'loading' ? <p style={{ padding: 12, fontSize: 13, color: T.muted }}>Loading conversations…</p> : null}
+                    {listState === 'error' ? <p style={{ padding: 12, fontSize: 13, color: T.danger }}>{errorCopy('unavailable')}</p> : null}
+                    {listState === 'ready' && threads.length === 0 ? <p style={{ padding: 12, fontSize: 13, color: T.muted }}>No conversations yet. Pick a character and say hello.</p> : null}
+                    <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        {threads.map(item => {
+                            const active = item.id === thread?.id;
+                            return (
+                                <li key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 2, borderRadius: 10, background: active ? T.raised : 'transparent' }}>
+                                    <button
+                                        type="button"
+                                        onClick={() => pickThread(item)}
+                                        aria-current={active ? 'true' : undefined}
+                                        style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2, padding: '7px 8px', background: 'transparent', border: 0, color: T.text, cursor: 'pointer', textAlign: 'left' }}
+                                    >
+                                        <span style={{ fontSize: 13.5, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.title}</span>
+                                        <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: T.muted }}>
+                                            <span style={{ padding: '0 7px', borderRadius: 999, border: `1px solid ${lookup(item.agent_id).accentColor}88`, color: lookup(item.agent_id).accentColor, fontWeight: 600 }}>{lookup(item.agent_id).displayName}</span>
+                                            {item.active_run_id ? <span className="sai-pulse">writing…</span> : relativeTime(item.updated_at)}
+                                        </span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => void removeThread(item)}
+                                        aria-label={confirmDelete === item.id ? `Confirm delete ${item.title}` : `Delete ${item.title}`}
+                                        title={confirmDelete === item.id ? 'Click again to delete' : 'Delete'}
+                                        style={{ flexShrink: 0, margin: 2, padding: confirmDelete === item.id ? '4px 8px' : 6, background: confirmDelete === item.id ? '#7f1d1d' : 'transparent', border: 0, borderRadius: 8, color: confirmDelete === item.id ? '#fecaca' : T.dim, cursor: 'pointer', fontSize: 12 }}
+                                    >
+                                        {confirmDelete === item.id ? 'Delete?' : <Icon path={ICON.trash} size={14} />}
+                                    </button>
+                                </li>
+                            );
+                        })}
+                    </ul>
+                </div>
+            </aside>
+
+            {/* Main pane */}
+            <main className="app-panel" style={{ display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: narrow ? 460 : 520, height: narrow ? undefined : 'calc(100vh - 9rem)', overflow: 'hidden' }}>
+                <header style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', padding: '12px 16px', borderBottom: `1px solid ${T.border}`, background: `linear-gradient(135deg, ${agent.accentColor}1f, transparent 60%)` }}>
+                    <AgentAvatar agent={agent} state={avatarState} size={narrow ? 56 : 72} />
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <h1 style={{ margin: 0, fontSize: 19, fontWeight: 600 }}>{agent.displayName}</h1>
+                            <StatusPill status={status} loading={loading} />
+                        </div>
+                        <div style={{ fontSize: 13, color: T.muted, marginTop: 2 }}>{agent.role}</div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <button type="button" className="app-secondary-button app-touch-target" disabled={importing} onClick={() => void importLegacy()}>
+                            {importing ? 'Importing…' : 'Legacy import'}
+                        </button>
+                        {config ? (
+                            <button type="button" className="app-secondary-button app-touch-target" onClick={() => setSettingsOpen(true)} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                <Icon path={ICON.gear} size={14} /> Settings
+                            </button>
                         ) : null}
                     </div>
+                </header>
 
-                    {configError && (
-                        <p role="alert" data-ai-config-error className="rounded-lg border border-red-900/60 bg-red-950/40 px-2.5 py-2 text-xs leading-5 text-red-300">
-                            {configError}
-                        </p>
-                    )}
+                {notice ? (
+                    <div role="status" style={{ margin: '10px 16px 0', padding: '8px 12px', borderRadius: 10, fontSize: 13, border: `1px solid ${notice.tone === 'ok' ? '#064e3b' : '#7f1d1d99'}`, background: notice.tone === 'ok' ? '#022c2299' : '#450a0a66', color: notice.tone === 'ok' ? '#6ee7b7' : '#fca5a5' }}>
+                        {notice.text}
+                    </div>
+                ) : null}
 
-                    {configState === 'ready' && (
-                        <form className="flex flex-col gap-2 sm:flex-row sm:items-center" onSubmit={event => { event.preventDefault(); void saveConfig(); }}>
-                            <label htmlFor="ai-api-key" className="sr-only">OpenRouter API key</label>
-                            <input
-                                id="ai-api-key"
-                                type="password"
-                                disabled={busy}
-                                value={apiKeyDraft}
-                                onChange={event => setApiKeyDraft(event.target.value)}
-                                placeholder={config?.hasApiKey ? 'Replace the stored key' : 'sk-or-v1-…'}
-                                autoComplete="off"
-                                spellCheck={false}
-                                maxLength={512}
-                                data-requires-write
-                                data-ai-config-key
-                                className="app-control app-touch-target w-full px-3 font-mono text-sm"
-                            />
-                            <button
-                                type="submit"
-                                disabled={busy || apiKeyDraft.trim().length === 0}
-                                data-requires-write
-                                data-ai-config-save
-                                className="app-primary-button app-touch-target shrink-0"
-                            >
-                                <KeyIcon className="h-3.5 w-3.5" />
-                                {pending === 'config' ? 'Saving…' : 'Save key'}
-                            </button>
-                        </form>
-                    )}
-                    <p className="text-xs leading-5 text-zinc-400">
-                        Get a key at <a className="text-blue-400 hover:underline" href="https://openrouter.ai/keys" target="_blank" rel="noopener noreferrer">openrouter.ai/keys</a>, then save it here. Saving a new key replaces the old one; the stored
-                        value is never displayed again.
-                    </p>
-                </section>
-            )}
-
-            {/* -------------------------- conversation workspace ------------------------- */}
-            <div className="app-panel overflow-hidden grid lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
-                {/* ------------------------------ threads pane ------------------------------ */}
-                <aside style={{ backgroundColor: '#0d0d0f' }} className="flex min-w-0 flex-col border-b border-zinc-800" data-ai-sidebar>
-                    <div className="space-y-2 border-b border-zinc-800 p-3">
-                        <div className="flex items-center justify-between gap-2">
-                            <p className="text-xs font-semibold uppercase tracking-wide text-zinc-400">Conversations</p>
-                            <span className="text-xs tabular-nums text-zinc-400" data-ai-thread-count>
-                                {listState === 'ready' ? threads.length : ''}
-                            </span>
+                <div className="sai-scroll" style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 16 }}>
+                    {conversation.phase === 'loading' ? <p style={{ fontSize: 13, color: T.muted }}>Loading conversation…</p> : null}
+                    {showEmpty ? (
+                        <div style={{ maxWidth: 560, margin: '24px auto', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14, textAlign: 'center' }}>
+                            <AgentAvatar agent={agent} state={avatarState === 'idle' ? 'excited' : avatarState} size={120} />
+                            <div style={{ fontSize: 15, lineHeight: 1.55, color: T.muted }}>{agent.greeting}</div>
+                            <div style={{ display: 'flex', justifyContent: 'center' }}><PromptChips agent={agent} onPick={send} /></div>
                         </div>
-                        <label htmlFor="ai-model" className="sr-only">Model</label>
-                        <select
-                            id="ai-model"
-                            value={modelChoice}
-                            onChange={event => setModelChoice(event.target.value)}
-                            disabled={busy}
-                            data-requires-write
-                            data-ai-model
-                            className="app-control app-touch-target w-full px-2 text-xs"
-                        >
-                            {MODEL_PRESETS.map(option => (
-                                <option key={option.id} value={option.id}>{option.label}</option>
-                            ))}
-                            <option value={CUSTOM_MODEL}>Custom model id…</option>
-                        </select>
-                        {modelChoice === CUSTOM_MODEL && (
-                            <>
-                                <label htmlFor="ai-custom-model" className="sr-only">Custom model id</label>
-                                <input
-                                    id="ai-custom-model"
-                                    value={customModel}
-                                    onChange={event => setCustomModel(event.target.value)}
-                                    placeholder="vendor/model"
-                                    spellCheck={false}
-                                    autoComplete="off"
-                                    maxLength={128}
-                                    disabled={busy}
-                            aria-invalid={customModel.length > 0 && !customModelValid}
-                                    data-requires-write
-                                    data-ai-custom-model
-                                    className="app-control app-touch-target w-full px-2 font-mono text-xs"
-                                />
-                                {customModel.trim().length > 0 && !customModelValid && (
-                                    <p className="text-xs leading-4 text-red-400">
-                                        Use an OpenRouter id such as <code className="font-mono">vendor/model</code>.
-                                    </p>
-                                )}
-                            </>
-                        )}
-                        <button
-                            type="button"
-                            onClick={() => { void createThread(); }}
-                            disabled={busy || (modelChoice === CUSTOM_MODEL && !customModelValid)}
-                            data-requires-write
-                            data-ai-new-thread
-                            data-ai-new-model={configuredModel}
-                            className="app-primary-button app-touch-target w-full"
-                        >
-                            <PlusIcon className="h-3.5 w-3.5" />
-                            {pending === 'create' ? 'Creating…' : 'New conversation'}
-                        </button>
-                    </div>
-
-                    <div className="min-h-0 max-h-[26rem] flex-1 overflow-y-auto p-2">
-                        {listState === 'loading' && threads.length === 0 ? (
-                            <p role="status" className="px-2 py-6 text-center text-xs leading-5 text-zinc-400" data-ai-threads-loading>
-                                Loading conversations…
-                            </p>
-                        ) : listState === 'error' ? (
-                            <button type="button" className="app-secondary-button app-touch-target" onClick={() => { setError(null); void loadThreads(); }}>Retry conversations</button>
-                        ) : threads.length === 0 ? (
-                            <p className="app-empty-state p-3" data-ai-threads-empty>
-                                <span className="text-zinc-400">No conversations yet.<span data-requires-write> Choose a model to start one or import legacy conversations.</span></span>
-                            </p>
-                        ) : (
-                            <ul className="flex flex-col gap-0.5" data-ai-thread-list>
-                                {threads.map(thread => {
-                                    const active = thread.id === selectedId;
-                                    return (
-                                        <li
-                                            key={thread.id}
-                                            data-ai-thread-id={thread.id}
-                                            data-ai-thread-active={active ? 'true' : 'false'}
-                                            className={`flex items-center gap-1 rounded-lg px-2 py-1 transition-colors ${
-                                                active ? 'bg-zinc-800 text-white' : 'hover:bg-zinc-900'
-                                            }`}
-                                        >
-                                            <button
-                                                type="button"
-                                                disabled={busy}
-                                                onClick={() => selectThread(thread.id)}
-                                                aria-current={active ? 'true' : undefined}
-                                                className="app-touch-target min-w-0 flex-1 text-left"
-                                            >
-                                                <span className={`block truncate text-xs font-medium ${active ? 'text-white' : 'text-zinc-200'}`}>
-                                                    {thread.title}
-                                                </span>
-                                                <span className="mt-0.5 block truncate text-xs text-zinc-400">
-                                                    {modelLabel(thread.model)}{thread.updated_at ? ` · ${shortWhen(thread.updated_at)}` : ''}
-                                                </span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                disabled={busy}
-                                                onClick={() => {
-                                                    setConfirmDeleteId(thread.id);
-                                                    if (!active) void openThread(thread.id);
-                                                }}
-                                                aria-label={`Delete conversation ${thread.title}`}
-                                                data-requires-write
-                                                data-ai-thread-delete={thread.id}
-                                                className="app-touch-target shrink-0 rounded-md px-3 text-zinc-400 transition hover:bg-zinc-800"
-                                            >
-                                                <TrashIcon className="h-3.5 w-3.5" />
-                                            </button>
-                                        </li>
-                                    );
-                                })}
-                            </ul>
-                        )}
-                    </div>
-                </aside>
-
-                {/* ---------------------------- conversation pane --------------------------- */}
-                <section className="flex min-h-[30rem] min-w-0 flex-col" data-ai-chat>
-                    {activeThread ? (
-                        <header className="flex flex-wrap items-start justify-between gap-2 border-b border-zinc-800 px-4 py-3">
-                            <div className="min-w-0">
-                                <h3 className="text-base font-semibold text-white" data-ai-thread-title>
-                                    {activeThread.title}
-                                </h3>
-                                <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-zinc-400">
-                                    <span className="inline-flex items-center rounded-full border border-violet-900 bg-violet-950/40 px-1.5 py-0.5 text-xs font-bold uppercase tracking-wide text-violet-300">
-                                        {modelLabel(activeThread.model)}
-                                    </span>
-                                    <span>{messages.length} message{messages.length === 1 ? '' : 's'}</span>
-                                </p>
-                            </div>
-                            <div onKeyDown={event => { if (event.key === 'Escape' && !busy) setConfirmDeleteId(null); }} className="flex flex-wrap items-center gap-1.5">
-                                {confirmDeleteId === activeThread.id ? (
-                                    <>
-                                        <span className="text-xs text-red-400">Delete this conversation?</span>
-                                        <button
-                                            type="button"
-                                            onClick={() => { void removeThread(activeThread.id); }}
-                                            disabled={busy}
-                                            data-requires-write
-                                            data-ai-delete-confirm={activeThread.id}
-                                            className="app-danger-button app-touch-target"
-                                        >
-                                            <TrashIcon className="h-3.5 w-3.5" />
-                                            {pending === `delete:${activeThread.id}` ? 'Deleting…' : 'Delete'}
-                                        </button>
-                                        <button
-                                            type="button"
-                                            autoFocus
-                                            disabled={pending !== null}
-                                            onClick={() => setConfirmDeleteId(null)}
-                                            data-ai-delete-cancel
-                                            className="app-secondary-button app-touch-target"
-                                        >
-                                            Cancel
-                                        </button>
-                                    </>
-                                ) : (
-                                    <>
-                                        <button
-                                            type="button"
-                                            onClick={() => { void openThread(activeThread.id); }}
-                                            disabled={busy}
-                                            data-ai-refresh
-                                            className="app-secondary-button app-touch-target"
-                                            title="Reload this conversation"
-                                        >
-                                            <RefreshIcon className="h-3.5 w-3.5" />
-                                            Reload
-                                        </button>
-                                        <button
-                                            type="button"
-                                            disabled={busy}
-                                            onClick={() => setConfirmDeleteId(activeThread.id)}
-                                            data-requires-write
-                                            data-ai-delete={activeThread.id}
-                                            className="app-danger-button app-touch-target"
-                                        >
-                                            <TrashIcon className="h-3.5 w-3.5" />
-                                            Delete
-                                        </button>
-                                    </>
-                                )}
-                            </div>
-                        </header>
                     ) : (
-                        <header className="flex items-center gap-2 border-b border-zinc-800 px-4 py-3">
-                            <ChatIcon className="h-4 w-4 text-zinc-400" />
-                            <h3 className="text-base font-semibold text-zinc-100">No conversation selected</h3>
-                        </header>
+                        <Transcript agent={agent} lookup={lookup} messages={conversation.messages} stream={conversation.stream} activity={conversation.activity} phase={conversation.phase} />
                     )}
+                </div>
 
-                    <div role="log" aria-label="Conversation messages" tabIndex={0} style={{ height: 'clamp(18rem, 48vh, 36rem)' }} className="flex shrink-0 flex-col gap-3 overflow-y-auto p-4" data-ai-transcript>
-                        {threadLoading ? (
-                            <p role="status" className="text-xs leading-5 text-zinc-400" data-ai-thread-loading>Loading conversation…</p>
-                        ) : !activeThread ? (
-                            <p className="max-w-md text-sm leading-6 text-zinc-400" data-ai-chat-empty>
-                                Select a conversation to view its messages.
-                            </p>
-                        ) : messages.length === 0 ? (
-                            <p className="max-w-md text-sm leading-6 text-zinc-400" data-ai-transcript-empty>
-                                This conversation is empty.<span data-requires-write> Write the first message below.</span>
-                            </p>
-                        ) : (
-                            messages.map(message => {
-                                const mine = message.role === 'user';
-                                return (
-                                    <div
-                                        key={message.id}
-                                        data-ai-message-role={message.role}
-                                        className={`flex flex-col gap-1 ${mine ? 'items-end' : 'items-start'}`}
-                                    >
-                                        {!mine && (
-                                            <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                                                Sidecar AI
-                                            </span>
-                                        )}
-                                        <div
-                                            className={`max-w-[85%] whitespace-pre-wrap text-sm ${
-                                                mine
-                                                    ? 'rounded-2xl rounded-br-md bg-blue-600/90 px-3.5 py-2 text-white'
-                                                    : 'rounded-2xl rounded-tl-md border border-zinc-800 bg-zinc-900/70 px-3.5 py-2.5 text-zinc-100'
-                                            } ${message.local ? 'opacity-70' : ''}`}
-                                        >
-                                            {message.content}
-                                        </div>
-                                        <span className="text-xs text-zinc-400">
-                                            {message.local ? 'Sending…' : when(message.created_at)}
-                                        </span>
-                                    </div>
-                                );
-                            })
-                        )}
-                        {pending === 'send' && (
-                            <div className="flex items-center gap-2 text-xs text-zinc-400" data-ai-thinking>
-                                <span className="h-2 w-2 animate-pulse rounded-full bg-blue-500" />
-                                Sidecar AI is thinking…
-                            </div>
-                        )}
-                        <div ref={transcriptEndRef} />
-                    </div>
+                <div style={{ padding: '8px 16px 14px', borderTop: `1px solid ${T.border}`, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {conversation.error ? <ErrorBanner code={conversation.error} onClose={() => conversation.setError(null)} /> : null}
+                    <Composer
+                        value={draft}
+                        onChange={setDraft}
+                        onSend={() => send(draft)}
+                        onCancel={() => void conversation.cancel()}
+                        phase={conversation.phase}
+                        accent={agent.accentColor}
+                        placeholder={`Message ${agent.displayName}… (Enter to send, Shift+Enter for a new line)`}
+                        flags={flags}
+                        onFlags={setFlags}
+                    />
+                </div>
+            </main>
 
-                    <div data-requires-write className="border-t border-zinc-800 p-3" data-ai-composer>
-                        <div className="flex flex-col gap-2">
-                            <label htmlFor="ai-composer-input" className="sr-only">Message Sidecar AI</label>
-                            <textarea
-                                id="ai-composer-input"
-                                ref={composerRef}
-                                value={draft}
-                                onChange={event => {
-                                    const value = event.target.value;
-                                    if (activeThread) drafts.current.set(activeThread.id, value);
-                                    setDraft(value);
-                                }}
-                                onKeyDown={event => {
-                                    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                                        event.preventDefault();
-                                        void sendMessage();
-                                    }
-                                }}
-                                rows={3}
-                                maxLength={MAX_PROMPT}
-                                spellCheck
-                                disabled={!activeThread}
-                                readOnly={busy}
-                                placeholder={activeThread ? 'Ask Sidecar AI anything…' : 'Select a conversation first'}
-                                data-requires-write
-                                data-ai-composer-input
-                                className="app-control min-h-[5rem] w-full resize-y px-3 py-2 text-sm"
-                            />
-                            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                                <p className="text-xs leading-4 text-zinc-400">
-                                    Enter sends · Shift+Enter adds a line · {activeThread ? modelLabel(activeThread.model) : 'no model yet'}
-                                </p>
-                                <button
-                                    type="button"
-                                    onClick={() => { void sendMessage(); }}
-                                    disabled={!activeThread || busy || draft.trim().length === 0}
-                                    data-requires-write
-                                    data-ai-send
-                                    className="app-primary-button app-touch-target shrink-0"
-                                >
-                                    <SendIcon className="h-3.5 w-3.5" />
-                                    {pending === 'send' ? 'Sending…' : 'Send'}
-                                </button>
-                            </div>
-                        </div>
-                    </div>
-                </section>
-            </div>
-
+            {settingsOpen && config ? (
+                <SettingsModal
+                    base={base}
+                    config={config}
+                    status={status}
+                    onClose={() => setSettingsOpen(false)}
+                    onSaved={setConfig}
+                    onRefresh={refresh}
+                    onAgentsChanged={refreshAgents}
+                />
+            ) : null}
         </div>
     );
 };
 
 /* -------------------------------------------------------------------------- */
-/* dashboardWidgets — recent conversations card                               */
+/* dashboardWidgets — recent conversations                                    */
 /* -------------------------------------------------------------------------- */
 
-export const AiSummaryWidget = ({ accountDisplayName }: WidgetProps) => {
-    const [threads, setThreads] = useState<Thread[]>([]);
-    const [count, setCount] = useState<number | null>(null);
+type WidgetProps = { accountDisplayName?: string; apiBase?: string };
+
+export const AiDashboardWidget = ({ apiBase }: WidgetProps) => {
+    const base = safeBase(apiBase);
+    const { roster, lookup } = useAgents(base);
+    const remembered = useMemo(() => store.get(AGENT_KEY), []);
+    const agent = activeAgent(roster, remembered);
+    const { status, loading } = useStatus(base);
+    const [threads, setThreads] = useState<Thread[] | null>(null);
     const [failed, setFailed] = useState(false);
 
     useEffect(() => {
         let cancelled = false;
-        void call(`${DEFAULT_API_BASE}/threads`)
-            .then(body => {
-                if (cancelled) return;
-                const parsed = parseThreads(body);
-                if (parsed.error) {
-                    setFailed(true);
-                    return;
-                }
-                setThreads(parsed.items.slice(0, 4));
-                setCount(parsed.items.length);
-            })
-            .catch(() => { if (!cancelled) setFailed(true); });
+        void api(`${base}/threads`).then(result => {
+            if (cancelled) return;
+            if (!result.ok) setFailed(true);
+            else setThreads(parseThreadList(result.body).slice(0, 4));
+        });
         return () => { cancelled = true; };
-    }, []);
+    }, [base]);
 
-    const who = typeof accountDisplayName === 'string' && accountDisplayName.trim().length > 0
-        ? accountDisplayName.trim().slice(0, 80)
-        : 'this workspace';
+    const configured = status ? status.mode !== 'unconfigured' : null;
 
     return (
-        <section style={{ overflowWrap: 'anywhere' }} className="app-panel flex h-full min-w-0 flex-col gap-2 p-4" data-plugin-extension="ai-summary">
-            <header className="flex flex-col gap-0.5">
-                <p className="text-xs font-semibold uppercase tracking-wide text-zinc-400 flex items-center gap-1.5">
-                    <SparklesIcon className="h-3.5 w-3.5" />
-                    Sidecar AI
-                </p>
-                <h3 className="text-base font-semibold">AI conversations</h3>
-            </header>
+        <section className="app-panel" data-ai-summary style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: 16, color: T.text }}>
+            <GlobalStyle />
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                <AgentAvatar agent={agent} state={configured === false ? 'offline' : 'idle'} size={56} />
+                <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontSize: 15, fontWeight: 600 }}>Sidecar AI</div>
+                    <div style={{ fontSize: 12, color: T.muted }}>{agent.displayName} · {agent.role}</div>
+                </div>
+                <StatusPill status={status} loading={loading} />
+            </div>
+
             {failed ? (
-                <p role="alert" className="text-sm leading-5 text-zinc-400">Sidecar AI is unavailable right now.</p>
-            ) : count === null ? (
-                <p role="status" className="text-sm leading-5 text-zinc-400" data-ai-summary-loading>Loading…</p>
+                <p style={{ margin: 0, fontSize: 13, color: T.danger }}>{errorCopy('unavailable')}</p>
+            ) : threads === null ? (
+                <p style={{ margin: 0, fontSize: 13, color: T.muted }}>Loading…</p>
+            ) : threads.length === 0 ? (
+                <p style={{ margin: 0, fontSize: 13, lineHeight: 1.5, color: T.muted }} data-ai-summary-empty>No conversations yet. {agent.greeting || 'Ask a question to get started.'}</p>
             ) : (
-                <>
-                    <p className="text-sm leading-5 text-zinc-400" data-ai-summary-count={count}>
-                        {count === 1 ? '1 conversation' : `${count} conversations`} for {who}.
-                    </p>
-                    {threads.length > 0 ? (
-                        <ul className="flex flex-col gap-1" data-ai-summary-list>
-                            {threads.map(thread => (
-                                <li key={thread.id} className="flex min-w-0 items-baseline gap-1.5">
-                                    <span title={thread.title} className="truncate text-xs text-zinc-700 dark:text-zinc-300">• {thread.title}</span>
-                                    <span className="ml-auto shrink-0 text-xs text-zinc-400">
-                                        {thread.updated_at ? shortWhen(thread.updated_at) : ''}
-                                    </span>
-                                </li>
-                            ))}
-                        </ul>
-                    ) : (
-                        <p className="text-sm leading-5 text-zinc-400" data-ai-summary-empty>No conversations yet.</p>
-                    )}
-                </>
+                <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    {threads.map(item => (
+                        <li key={item.id}>
+                            <a href={PAGE_HREF} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 8px', borderRadius: 10, color: T.text, textDecoration: 'none' }}>
+                                <AgentFace agent={lookup(item.agent_id)} size={22} />
+                                <span style={{ flex: 1, minWidth: 0, fontSize: 13.5, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.title}</span>
+                                <span style={{ fontSize: 11, color: T.muted, flexShrink: 0 }}>{relativeTime(item.updated_at)}</span>
+                            </a>
+                        </li>
+                    ))}
+                </ul>
             )}
-            <a
-                href={PAGE_HREF}
-                className="mt-auto app-touch-target inline-flex items-center text-sm font-medium text-blue-400 underline-offset-2 hover:underline dark:text-blue-400"
-            >
-                Open Sidecar AI
+
+            <a href={PAGE_HREF} className="app-primary-button app-touch-target" style={{ marginTop: 'auto', alignSelf: 'flex-start', textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Icon path={ICON.expand} size={14} /> Open Sidecar AI
             </a>
         </section>
     );
@@ -1066,12 +2453,13 @@ export const AiSummaryWidget = ({ accountDisplayName }: WidgetProps) => {
 
 /**
  * The documented runtime bundle shape: `export default { extensions: { <kind>: [{ id, component }] } }`. Ids match
- * `sidecar.plugin.json` (`pages[].id`, `extensions.dashboardWidgets[].id`); the host resolves the component for the
- * matched id and mounts it inside its own error boundary.
+ * `sidecar.plugin.json` (`pages[].id`, `extensions.dashboardWidgets[].id`, `extensions.overlays[].id`); the host
+ * resolves the component for the matched id and mounts it inside its own error boundary.
  */
 export const extensions = {
-    pages: [{ id: 'ai-home', component: AiHomePage }],
-    dashboardWidgets: [{ id: 'ai-summary', component: AiSummaryWidget }],
+    pages: [{ id: 'ai-home', component: AiWorkspace }],
+    dashboardWidgets: [{ id: 'ai-summary', component: AiDashboardWidget }],
+    overlays: [{ id: 'ai-overlay', component: AiOverlay }],
 };
 
 export default { extensions };

@@ -1,16 +1,32 @@
 {
   "id": "plugin.ai",
   "name": "Sidecar AI",
-  "description": "Personal AI assistant workspace with multi-thread conversations, OpenRouter model selection, and one-click legacy thread import.",
-  "version": "1.1.3",
-  "sidecarCompat": "^1.1.0",
+  "description": "Sidecar AI: a clean generic assistant plus unlimited custom animated characters (portable import/export), a global floating overlay, a full workspace and live sidecar-ai backend runs with OpenRouter fallback.",
+  "version": "2.0.0",
+  "sidecarCompat": "^1.2.0",
   "defaultState": "disabled",
-  "permissions": ["read", "write_personal", "manage_settings"],
-  "storage": { "schema": true, "kv": true },
+  "permissions": [
+    "read",
+    "write_personal",
+    "manage_settings"
+  ],
+  "storage": {
+    "schema": true,
+    "kv": true
+  },
   "extensionPoints": {
-    "nav": ["ai-nav"],
-    "dashboardWidgets": ["ai-summary"],
-    "aiContextProviders": ["ai-threads-context"]
+    "nav": [
+      "ai-nav"
+    ],
+    "dashboardWidgets": [
+      "ai-summary"
+    ],
+    "overlays": [
+      "ai-overlay"
+    ],
+    "aiContextProviders": [
+      "ai-threads-context"
+    ]
   },
   "pages": [
     {
@@ -21,14 +37,114 @@
     }
   ],
   "apiRoutes": [
-    { "id": "list-threads", "method": "GET", "path": "threads", "requiresPermission": "read" },
-    { "id": "create-thread", "method": "POST", "path": "threads", "requiresPermission": "write_personal" },
-    { "id": "get-thread", "method": "GET", "path": "threads/:id", "requiresPermission": "read" },
-    { "id": "delete-thread", "method": "DELETE", "path": "threads/:id", "requiresPermission": "write_personal" },
-    { "id": "post-message", "method": "POST", "path": "threads/:id/messages", "requiresPermission": "write_personal" },
-    { "id": "import-legacy", "method": "POST", "path": "import-legacy", "requiresPermission": "write_personal" },
-    { "id": "get-config", "method": "GET", "path": "config", "requiresPermission": "manage_settings" },
-    { "id": "put-config", "method": "PUT", "path": "config", "requiresPermission": "manage_settings" }
+    {
+      "id": "get-status",
+      "method": "GET",
+      "path": "status",
+      "requiresPermission": "read"
+    },
+    {
+      "id": "list-threads",
+      "method": "GET",
+      "path": "threads",
+      "requiresPermission": "read"
+    },
+    {
+      "id": "create-thread",
+      "method": "POST",
+      "path": "threads",
+      "requiresPermission": "write_personal"
+    },
+    {
+      "id": "get-thread",
+      "method": "GET",
+      "path": "threads/:id",
+      "requiresPermission": "read"
+    },
+    {
+      "id": "delete-thread",
+      "method": "DELETE",
+      "path": "threads/:id",
+      "requiresPermission": "write_personal"
+    },
+    {
+      "id": "post-message",
+      "method": "POST",
+      "path": "threads/:id/messages",
+      "requiresPermission": "write_personal"
+    },
+    {
+      "id": "poll-run",
+      "method": "GET",
+      "path": "threads/:id/runs/:runId/poll",
+      "requiresPermission": "read"
+    },
+    {
+      "id": "cancel-run",
+      "method": "POST",
+      "path": "threads/:id/runs/:runId/cancel",
+      "requiresPermission": "write_personal"
+    },
+    {
+      "id": "import-legacy",
+      "method": "POST",
+      "path": "import-legacy",
+      "requiresPermission": "write_personal"
+    },
+    {
+      "id": "get-config",
+      "method": "GET",
+      "path": "config",
+      "requiresPermission": "manage_settings"
+    },
+    {
+      "id": "put-config",
+      "method": "PUT",
+      "path": "config",
+      "requiresPermission": "manage_settings"
+    },
+    {
+      "id": "list-agents",
+      "method": "GET",
+      "path": "agents",
+      "requiresPermission": "read"
+    },
+    {
+      "id": "create-agent",
+      "method": "POST",
+      "path": "agents",
+      "requiresPermission": "manage_settings"
+    },
+    {
+      "id": "update-agent",
+      "method": "PUT",
+      "path": "agents/:id",
+      "requiresPermission": "manage_settings"
+    },
+    {
+      "id": "delete-agent",
+      "method": "DELETE",
+      "path": "agents/:id",
+      "requiresPermission": "manage_settings"
+    },
+    {
+      "id": "get-agent-asset",
+      "method": "GET",
+      "path": "agents/:id/assets/:slot",
+      "requiresPermission": "read"
+    },
+    {
+      "id": "put-agent-asset",
+      "method": "PUT",
+      "path": "agents/:id/assets/:slot",
+      "requiresPermission": "manage_settings"
+    },
+    {
+      "id": "delete-agent-asset",
+      "method": "DELETE",
+      "path": "agents/:id/assets/:slot",
+      "requiresPermission": "manage_settings"
+    }
   ],
   "extensions": {
     "nav": [
@@ -46,6 +162,15 @@
         "description": "Recent AI conversations at a glance.",
         "placement": "main",
         "span": 1,
+        "requiresPermission": "read"
+      }
+    ],
+    "overlays": [
+      {
+        "id": "ai-overlay",
+        "label": "Sidecar AI Overlay",
+        "description": "Floating animated AI companion across Sidecar.",
+        "placement": "floating",
         "requiresPermission": "read"
       }
     ]
