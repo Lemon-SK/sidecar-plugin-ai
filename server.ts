@@ -705,6 +705,7 @@ type ContextItem = { kind: 'ticket' | 'client' | 'note'; label: string; detail: 
 type ContextRequest = {
     flags: { tickets: boolean; kb: boolean; contacts: boolean };
     page: { surface: 'tickets' | 'kb' | 'contacts' | 'scratchpad'; recordId?: string } | null;
+    promptText?: string;
 };
 
 const clip = (value: unknown, max: number): string => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : '');
@@ -728,21 +729,51 @@ const ticketItem = (row: unknown): ContextItem | null => {
     const title = clip(row.title, 160);
     if (!title) return null;
     const number = row.ticketNumber !== undefined && row.ticketNumber !== null ? `#${clip(String(row.ticketNumber), 20)} ` : '';
+    const status = clip(row.status, 30);
+    const priority = clip(row.priority, 30);
+    const type = clip(row.type, 30);
+    const requester = clip(row.requesterName ?? row.requester_name, 80);
+    const requesterEmail = clip(row.requesterEmail ?? row.requester_email, 80);
     const updated = formatDateShort(row.updatedAt ?? row.updated_at);
     const created = formatDateShort(row.createdAt ?? row.created_at);
+    const closed = formatDateShort(row.closedAt ?? row.closed_at);
+    const noteCount = Array.isArray(row.notes) ? row.notes.length : null;
     return {
         kind: 'ticket',
         label: `${number}${title}`.trim().slice(0, 300),
         detail: joinParts(
-            clip(row.status, 30),
-            clip(row.priority, 30),
-            clip(row.type, 30),
-            clip(row.requesterName ?? row.requester_name, 80),
-            updated ? `updated ${updated}` : '',
-            created ? `created ${created}` : '',
-            clip(row.description, 220),
+            status ? `status: ${status}` : '',
+            priority ? `priority: ${priority}` : '',
+            type ? `type: ${type}` : '',
+            requester ? `requester: ${requester}${requesterEmail ? ` (${requesterEmail})` : ''}` : requesterEmail ? `requester: ${requesterEmail}` : '',
+            updated ? `updated: ${updated}` : '',
+            created ? `created: ${created}` : '',
+            closed ? `closed: ${closed}` : '',
+            noteCount !== null ? `notes: ${noteCount}` : '',
+            clip(row.description, 200),
         ),
     };
+};
+
+const ticketNoteItems = (row: unknown, maxNotes = 4): ContextItem[] => {
+    if (!isRecord(row) || !Array.isArray(row.notes) || row.notes.length === 0) return [];
+    const num = row.ticketNumber !== undefined && row.ticketNumber !== null ? `#${clip(String(row.ticketNumber), 20)}` : clip(row.title, 60);
+    const recent = row.notes.slice(-maxNotes);
+    const out: ContextItem[] = [];
+    for (const note of recent) {
+        if (!isRecord(note)) continue;
+        const body = clip(note.content, 440);
+        if (!body) continue;
+        const author = clip(note.author, 50) || 'Note';
+        const ts = formatDateShort(note.createdAt ?? note.created_at);
+        const vis = note.isInternal === true || note.is_internal === true ? 'internal' : 'public';
+        out.push({
+            kind: 'ticket',
+            label: `Note on ${num} (${author}, ${vis}${ts ? `, ${ts}` : ''})`.slice(0, 300),
+            detail: body,
+        });
+    }
+    return out;
 };
 
 const kbItem = (row: unknown): ContextItem | null => {
@@ -790,10 +821,17 @@ const gatherContext = async (host: PluginHost | undefined, request: ContextReque
     const bridge = (name: 'tickets' | 'kb' | 'contacts'): HostBridge => (host[name] ?? {}) as HostBridge;
 
     const page = request.page;
+    let hydratedTicketId: string | null = null;
     if (page?.recordId && safeId(page.recordId)) {
         const id = page.recordId;
-        if (page.surface === 'tickets') add(ticketItem(await safeCall(() => bridge('tickets').get?.(id))));
-        else if (page.surface === 'kb') add(kbItem(await safeCall(() => bridge('kb').get?.(id))));
+        if (page.surface === 'tickets') {
+            const fullTicket = await safeCall(() => bridge('tickets').get?.(id));
+            if (fullTicket) {
+                hydratedTicketId = id;
+                add(ticketItem(fullTicket));
+                for (const noteItem of ticketNoteItems(fullTicket, 4)) add(noteItem);
+            }
+        } else if (page.surface === 'kb') add(kbItem(await safeCall(() => bridge('kb').get?.(id))));
         else if (page.surface === 'contacts') add(contactItem(await safeCall(() => bridge('contacts').get?.(id))));
     }
 
@@ -810,6 +848,24 @@ const gatherContext = async (host: PluginHost | undefined, request: ContextReque
     const allTicketRows = asRows(ticketsRaw);
     const allKbRows = asRows(kbRaw);
     const allContactRows = asRows(contactsRaw);
+
+    // If the prompt/task references a specific #ticketNumber (e.g. during delegation), hydrate its full record + notes.
+    if (!hydratedTicketId && request.promptText && allTicketRows.length > 0 && typeof bridge('tickets').get === 'function') {
+        const numMatch = /#([A-Za-z0-9_-]{3,40})/.exec(request.promptText);
+        if (numMatch) {
+            const needle = numMatch[1]!.toLowerCase();
+            const matched = allTicketRows.find(row => isRecord(row) && typeof row.ticketNumber === 'string' && row.ticketNumber.toLowerCase() === needle);
+            const matchedId = isRecord(matched) && typeof matched.id === 'string' && safeId(matched.id) ? matched.id : null;
+            if (matchedId) {
+                const fullTicket = await safeCall(() => bridge('tickets').get?.(matchedId));
+                if (fullTicket) {
+                    hydratedTicketId = matchedId;
+                    add(ticketItem(fullTicket));
+                    for (const noteItem of ticketNoteItems(fullTicket, 4)) add(noteItem);
+                }
+            }
+        }
+    }
 
     const shownTickets = allTicketRows.slice(0, ticketLimit);
     for (const row of shownTickets) add(ticketItem(row));
@@ -872,6 +928,7 @@ const contextFromBody = (body: z.infer<typeof messageSchema>): ContextRequest =>
             contacts: all || flags.contacts === true || inferred.contacts,
         },
         page: body.pageContext ?? null,
+        promptText: body.content,
     };
 };
 
@@ -1608,7 +1665,12 @@ const startHandoff = async (input: {
           WHERE id = $1 AND user_id = $2`,
         [childId, userId],
     );
-    const { items: childContextItems, countsNote: childCountsNote } = await gatherContext(input.host, { flags: inferContextFlags(`${handoff.title} ${handoff.task}`, true), page: null });
+    const handoffPrompt = `${handoff.title} ${handoff.task}`;
+    const { items: childContextItems, countsNote: childCountsNote } = await gatherContext(input.host, {
+        flags: inferContextFlags(handoffPrompt, true),
+        page: null,
+        promptText: handoffPrompt,
+    });
     const idempotencyKey = crypto.randomUUID();
     const payload = {
         agent: {
@@ -1714,7 +1776,11 @@ const runCharacterDelegations = async (input: {
     // The specialists work in parallel inside the shared deadline.
     const answers = await Promise.all(prepared.map(async item => {
         if (input.budgetLeft() < MIN_CALL_BUDGET_MS) return { ok: false as const, error: 'ai_budget_exhausted' };
-        const { items: childContextItems, countsNote: childCountsNote } = await gatherContext(input.host, { flags: inferContextFlags(item.task, true), page: null });
+        const { items: childContextItems, countsNote: childCountsNote } = await gatherContext(input.host, {
+            flags: inferContextFlags(item.task, true),
+            page: null,
+            promptText: item.task,
+        });
         const childContextMsg = contextAsSystemMessage(childContextItems);
         const childMessages: OpenRouterMessage[] = [
             { role: 'system', content: `${item.target.systemPrompt}${contextInstructionNote(childContextItems, childCountsNote)}\n\nYou were delegated this task by ${input.parent.name}. Reply with the finished result only.` },
