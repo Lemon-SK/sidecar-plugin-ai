@@ -713,15 +713,32 @@ const joinParts = (...parts: string[]): string | null => {
     return joined.length > 0 ? joined.slice(0, 500) : null;
 };
 
+const formatDateShort = (value: unknown): string => {
+    if (typeof value !== 'string' || !value.trim()) return '';
+    const parsed = Date.parse(value);
+    if (!Number.isFinite(parsed)) return clip(value, 32);
+    return new Date(parsed).toISOString().replace('T', ' ').slice(0, 16) + 'Z';
+};
+
 const ticketItem = (row: unknown): ContextItem | null => {
     if (!isRecord(row)) return null;
     const title = clip(row.title, 160);
     if (!title) return null;
     const number = row.ticketNumber !== undefined && row.ticketNumber !== null ? `#${clip(String(row.ticketNumber), 20)} ` : '';
+    const updated = formatDateShort(row.updatedAt ?? row.updated_at);
+    const created = formatDateShort(row.createdAt ?? row.created_at);
     return {
         kind: 'ticket',
         label: `${number}${title}`.trim().slice(0, 300),
-        detail: joinParts(clip(row.status, 30), clip(row.priority, 30), clip(row.requesterName, 80)),
+        detail: joinParts(
+            clip(row.status, 30),
+            clip(row.priority, 30),
+            clip(row.type, 30),
+            clip(row.requesterName ?? row.requester_name, 80),
+            updated ? `updated ${updated}` : '',
+            created ? `created ${created}` : '',
+            clip(row.description, 220),
+        ),
     };
 };
 
@@ -729,14 +746,23 @@ const kbItem = (row: unknown): ContextItem | null => {
     if (!isRecord(row)) return null;
     const title = clip(row.title, 160);
     if (!title) return null;
-    return { kind: 'note', label: `KB: ${title}`, detail: joinParts(clip(row.category, 60), clip(row.content, 380)) };
+    const updated = formatDateShort(row.updatedAt ?? row.updated_at);
+    return {
+        kind: 'note',
+        label: `KB: ${title}`,
+        detail: joinParts(clip(row.category, 60), updated ? `updated ${updated}` : '', clip(row.content, 340)),
+    };
 };
 
 const contactItem = (row: unknown): ContextItem | null => {
     if (!isRecord(row)) return null;
     const name = clip(row.name, 120);
     if (!name) return null;
-    return { kind: 'client', label: name, detail: joinParts(clip(row.role, 80), clip(row.email, 120)) };
+    return {
+        kind: 'client',
+        label: name,
+        detail: joinParts(clip(row.groupName ?? row.group_name ?? row.group, 80), clip(row.role, 80), clip(row.email, 120), clip(row.phone, 40)),
+    };
 };
 
 type HostBridge = { list?: (options?: unknown) => Promise<unknown>; get?: (id: string) => Promise<unknown> };
@@ -768,10 +794,14 @@ const gatherContext = async (host: PluginHost | undefined, request: ContextReque
         else if (page.surface === 'contacts') add(contactItem(await safeCall(() => bridge('contacts').get?.(id))));
     }
 
+    const activeCount = Number(request.flags.tickets) + Number(request.flags.kb) + Number(request.flags.contacts);
+    const ticketLimit = activeCount === 1 ? MAX_CONTEXT_ITEMS : 6;
+    const kbLimit = activeCount === 1 ? MAX_CONTEXT_ITEMS : 4;
+    const contactLimit = activeCount === 1 ? MAX_CONTEXT_ITEMS : 4;
     const [tickets, kb, contacts] = await Promise.all([
-        request.flags.tickets ? safeCall(() => bridge('tickets').list?.({ limit: 6 })) : null,
-        request.flags.kb ? safeCall(() => bridge('kb').list?.({ limit: 4 })) : null,
-        request.flags.contacts ? safeCall(() => bridge('contacts').list?.({ limit: 4 })) : null,
+        request.flags.tickets ? safeCall(() => bridge('tickets').list?.({ limit: ticketLimit })) : null,
+        request.flags.kb ? safeCall(() => bridge('kb').list?.({ limit: kbLimit })) : null,
+        request.flags.contacts ? safeCall(() => bridge('contacts').list?.({ limit: contactLimit })) : null,
     ]);
     for (const row of asRows(tickets)) add(ticketItem(row));
     for (const row of asRows(kb)) add(kbItem(row));
@@ -779,15 +809,42 @@ const gatherContext = async (host: PluginHost | undefined, request: ContextReque
     return items.slice(0, MAX_CONTEXT_ITEMS);
 };
 
+const TICKET_HINT = /\b(tickets?|issues?|incidents?|queue|triage|sla|helpdesk|assigned|backlog|open|closed|resolved|activity|updates?|status|recent|report|summary)\b/i;
+const KB_HINT = /\b(kb|knowledge\s*base|articles?|runbooks?|docs?|documentation|procedures?|guides?|how\s+to|sop|wiki)\b/i;
+const CONTACT_HINT = /\b(contacts?|clients?|customers?|companies|company|orgs?|organizations?|groups?|directory|phone|email)\b/i;
+
+const inferContextFlags = (textInput: string, defaultAll = false): ContextRequest['flags'] => {
+    const tickets = TICKET_HINT.test(textInput);
+    const kb = KB_HINT.test(textInput);
+    const contacts = CONTACT_HINT.test(textInput);
+    if (!tickets && !kb && !contacts && defaultAll) return { tickets: true, kb: true, contacts: true };
+    return { tickets, kb, contacts };
+};
+
 const contextFromBody = (body: z.infer<typeof messageSchema>): ContextRequest => {
     const include = body.includeContext;
+    if (include === false) {
+        return { flags: { tickets: false, kb: false, contacts: false }, page: body.pageContext ?? null };
+    }
     const all = include === true;
-    const flags = typeof include === 'object' && include !== null ? include : {};
+    const explicitObj = typeof include === 'object' && include !== null;
+    const flags = explicitObj ? include : {};
+    const anyExplicit = all || (explicitObj && (flags.tickets === true || flags.kb === true || flags.contacts === true));
+    const inferred = anyExplicit ? { tickets: false, kb: false, contacts: false } : inferContextFlags(body.content, false);
     return {
-        flags: { tickets: all || flags.tickets === true, kb: all || flags.kb === true, contacts: all || flags.contacts === true },
+        flags: {
+            tickets: all || flags.tickets === true || inferred.tickets,
+            kb: all || flags.kb === true || inferred.kb,
+            contacts: all || flags.contacts === true || inferred.contacts,
+        },
         page: body.pageContext ?? null,
     };
 };
+
+const contextInstructionNote = (items: readonly ContextItem[]): string =>
+    items.length > 0
+        ? '\nLive read-only Sidecar workspace records (tickets, KB articles, contacts) have been pre-loaded in this request\'s context. Use them directly to answer and cite exact ticket numbers, statuses, and timestamps rather than claiming records are inaccessible.'
+        : '';
 
 const contextAsSystemMessage = (items: readonly ContextItem[]): string | null =>
     items.length === 0
@@ -1479,6 +1536,7 @@ const parseHandoffs = (reply: string, roster: readonly Character[], parentAgentI
 const startHandoff = async (input: {
     database: SqlDatabase;
     sidecar: SidecarAiConfig;
+    host?: PluginHost;
     userId: string;
     parentThreadId: string;
     parentAgentId: string;
@@ -1516,11 +1574,16 @@ const startHandoff = async (input: {
           WHERE id = $1 AND user_id = $2`,
         [childId, userId],
     );
+    const childContextItems = await gatherContext(input.host, { flags: inferContextFlags(`${handoff.title} ${handoff.task}`, true), page: null });
     const idempotencyKey = crypto.randomUUID();
     const payload = {
-        agent: { id: handoff.target.id, displayName: handoff.target.name, instructions: handoff.target.systemPrompt },
+        agent: {
+            id: handoff.target.id,
+            displayName: handoff.target.name,
+            instructions: `${handoff.target.systemPrompt}${contextInstructionNote(childContextItems)}`,
+        },
         messages: [{ role: 'user', content: handoff.task.slice(0, MAX_PROMPT) }],
-        context: [],
+        context: childContextItems.map(item => ({ kind: item.kind, label: item.label.slice(0, 300), detail: item.detail ? item.detail.slice(0, 500) : null })),
         model,
         ref: { threadId: childId, ownerId: userId, ...(userMessageId ? { userMessageId } : {}), runId: crypto.randomUUID() },
     };
@@ -1561,6 +1624,7 @@ type DelegationRun = { callId: string; content: string };
  */
 const runCharacterDelegations = async (input: {
     database: SqlDatabase;
+    host?: PluginHost;
     userId: string;
     apiKey: string;
     parentThreadId: string;
@@ -1616,13 +1680,17 @@ const runCharacterDelegations = async (input: {
     // The specialists work in parallel inside the shared deadline.
     const answers = await Promise.all(prepared.map(async item => {
         if (input.budgetLeft() < MIN_CALL_BUDGET_MS) return { ok: false as const, error: 'ai_budget_exhausted' };
+        const childContextItems = await gatherContext(input.host, { flags: inferContextFlags(item.task, true), page: null });
+        const childContextMsg = contextAsSystemMessage(childContextItems);
+        const childMessages: OpenRouterMessage[] = [
+            { role: 'system', content: `${item.target.systemPrompt}${contextInstructionNote(childContextItems)}\n\nYou were delegated this task by ${input.parent.name}. Reply with the finished result only.` },
+            ...(childContextMsg ? [{ role: 'system' as const, content: childContextMsg }] : []),
+            { role: 'user', content: item.task },
+        ];
         return completeChatRaw(
             input.apiKey,
             item.model,
-            [
-                { role: 'system', content: `${item.target.systemPrompt}\n\nYou were delegated this task by ${input.parent.name}. Reply with the finished result only.` },
-                { role: 'user', content: item.task },
-            ],
+            childMessages,
             input.signal,
         );
     }));
@@ -1773,7 +1841,7 @@ const postMessage = async (raw: unknown) => {
             const team = isRoot ? teamPayload(await loadTeamAgents(database)) : null;
             const roster = isRoot ? await loadCharacters(database) : [];
             const others = roster.filter(item => item.id !== agentId);
-            const instructions = roster.length >= 2 && others.length >= 1 ? `${agent.systemPrompt}\n${handoffInstructions(others)}` : agent.systemPrompt;
+            const instructions = `${roster.length >= 2 && others.length >= 1 ? `${agent.systemPrompt}\n${handoffInstructions(others)}` : agent.systemPrompt}${contextInstructionNote(contextItems)}`;
             const payload = {
                 agent: { id: agentId, displayName: agent.name, instructions },
                 messages: capHistory(history),
@@ -1849,7 +1917,7 @@ const postMessage = async (raw: unknown) => {
                 reply = text(first.content, MAX_REPLY).trim();
             } else {
                 const results = await runCharacterDelegations({
-                    database, userId, apiKey, parentThreadId: threadId, parent: { id: agentId, name: agent.name }, roster: others,
+                    database, host: ctx.host, userId, apiKey, parentThreadId: threadId, parent: { id: agentId, name: agent.name }, roster: others,
                     calls: first.toolCalls, defaultModel, signal: deadline.signal, budgetLeft,
                 });
                 const followUp: OpenRouterMessage[] = [
@@ -2231,7 +2299,7 @@ const pollRun = async (raw: unknown) => {
                 if (handoffs.length > 0) {
                     const defaultModel = backend.model ?? DEFAULT_MODEL;
                     await Promise.all(handoffs.map((handoff, index) => startHandoff({
-                        database, sidecar: backend.sidecar!, userId, parentThreadId: threadId, parentAgentId: agentId,
+                        database, sidecar: backend.sidecar!, host: ctx.host, userId, parentThreadId: threadId, parentAgentId: agentId,
                         delegationId: `handoff:${normalizedRun}:${index}`, handoff, defaultModel, signal: ctx.signal,
                     }).catch(error => {
                         if (isTxBlocked(error)) throw error;
