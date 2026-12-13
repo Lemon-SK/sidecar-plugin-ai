@@ -19,7 +19,7 @@
  * Every data call is a same-origin `fetch` against `/api/p/plugin.ai/...` — this plugin's own `server.ts`, behind the
  * host's permission gate. No key or signing secret ever reaches this file.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 
 /* -------------------------------------------------------------------------- */
@@ -301,7 +301,33 @@ type Thread = {
     last_event_seq: number;
     created_at: string;
     updated_at: string;
+    /** Delegation (v2.1): a child thread points at the conversation that delegated to it. */
+    parent_thread_id: string | null;
+    delegated_by_agent_id: AgentId | null;
+    delegation_status: DelegationStatus | null;
+    delegation_progress: number;
+    delegation_summary: string | null;
 };
+
+type DelegationStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+const DELEGATION_STATUSES: readonly string[] = ['queued', 'running', 'completed', 'failed', 'cancelled'];
+const delegationStatusOf = (value: unknown): DelegationStatus | null =>
+    typeof value === 'string' && DELEGATION_STATUSES.includes(value) ? (value as DelegationStatus) : null;
+
+/** One delegated task as the UI shows it: a persisted child thread, overlaid with live `delegation.*` events of the run. */
+type DelegationItem = {
+    key: string;
+    childThreadId: string | null;
+    agentId: AgentId;
+    delegatedBy: AgentId | null;
+    title: string;
+    model: string | null;
+    status: DelegationStatus;
+    progress: number;
+    summary: string;
+};
+
+type ParentInfo = { id: string; title: string; agent_id: AgentId };
 
 type Message = {
     id: string;
@@ -396,8 +422,61 @@ const parseThread = (value: unknown): Thread | null => {
         last_event_seq: Number.isFinite(Number(value.last_event_seq)) ? Number(value.last_event_seq) : 0,
         created_at: str(value.created_at),
         updated_at: str(value.updated_at),
+        parent_thread_id: typeof value.parent_thread_id === 'string' && value.parent_thread_id.length > 0 ? value.parent_thread_id : null,
+        delegated_by_agent_id: typeof value.delegated_by_agent_id === 'string' ? agentIdOf(value.delegated_by_agent_id) : null,
+        delegation_status: delegationStatusOf(value.delegation_status),
+        delegation_progress: Number.isFinite(Number(value.delegation_progress)) ? Math.max(0, Math.min(100, Math.round(Number(value.delegation_progress)))) : 0,
+        delegation_summary: typeof value.delegation_summary === 'string' && value.delegation_summary.length > 0 ? value.delegation_summary : null,
     };
 };
+
+const parseThreads = (value: unknown): Thread[] =>
+    Array.isArray(value) ? value.map(parseThread).filter((item): item is Thread => item !== null) : [];
+
+const parseParent = (value: unknown): ParentInfo | null =>
+    isRecord(value) && typeof value.id === 'string' && value.id.length > 0
+        ? { id: value.id, title: str(value.title).trim() || 'New conversation', agent_id: agentIdOf(value.agent_id) }
+        : null;
+
+const delegationFromThread = (child: Thread): DelegationItem => ({
+    key: child.id,
+    childThreadId: child.id,
+    agentId: child.agent_id,
+    delegatedBy: child.delegated_by_agent_id,
+    title: child.title,
+    model: child.model || null,
+    status: child.delegation_status ?? 'queued',
+    progress: child.delegation_status === 'completed' ? 100 : child.delegation_progress,
+    summary: child.delegation_summary ?? '',
+});
+
+/** Persisted children first (oldest first), live events overlay them by `childThreadId`; live-only entries trail. */
+const mergeDelegations = (children: readonly Thread[], live: Readonly<Record<string, DelegationItem>>): DelegationItem[] => {
+    const liveByChild = new Map<string, DelegationItem>();
+    const liveOnly: DelegationItem[] = [];
+    for (const item of Object.values(live)) {
+        if (item.childThreadId) liveByChild.set(item.childThreadId, item);
+    }
+    // A persisted terminal state is never reopened by a stale live (non-terminal) overlay.
+    const out = children.map(child => {
+        const overlay = liveByChild.get(child.id);
+        return overlay && !(isTerminalDelegation(child.delegation_status) && !isTerminalDelegation(overlay.status)) ? overlay : delegationFromThread(child);
+    });
+    const known = new Set(children.map(child => child.id));
+    for (const item of Object.values(live)) if (!item.childThreadId || !known.has(item.childThreadId)) liveOnly.push(item);
+    return [...out, ...liveOnly];
+};
+
+const isTerminalDelegation = (status: DelegationStatus | null | undefined): boolean =>
+    status === 'completed' || status === 'failed' || status === 'cancelled';
+
+const delegationBadge = (status: DelegationStatus | null, progress: number): string =>
+    status === 'running' ? `Running ${progress}%` : status === 'completed' ? 'Done' : status === 'failed' ? 'Failed' : status === 'cancelled' ? 'Cancelled' : status === 'queued' ? 'Queued' : '';
+
+const delegationAvatarState = (status: DelegationStatus | null): AvatarState =>
+    status === 'running' ? 'working' : status === 'completed' ? 'success' : status === 'failed' || status === 'cancelled' ? 'warning' : status === 'queued' ? 'thinking' : 'idle';
+
+const threadHref = (id: string): string => `${PAGE_HREF}?thread=${enc(id)}`;
 
 const parseMessage = (value: unknown): Message | null => {
     if (!isRecord(value) || typeof value.id !== 'string' || typeof value.content !== 'string') return null;
@@ -526,8 +605,13 @@ type SendOptions = {
  * (`async_run`), streaming deltas into `stream`. OpenRouter answers synchronously. `token` invalidates a stale poll loop
  * whenever the conversation is switched, cancelled or unmounted.
  */
-const useConversation = (base: string, onChanged?: () => void) => {
+const useConversation = (base: string, onChanged?: () => void, nameOf?: (id: AgentId) => string) => {
     const [thread, setThread] = useState<Thread | null>(null);
+    const [children, setChildren] = useState<Thread[]>([]);
+    const [parent, setParent] = useState<ParentInfo | null>(null);
+    const [live, setLive] = useState<Record<string, DelegationItem>>({});
+    const names = useRef(nameOf);
+    names.current = nameOf;
     const [messages, setMessages] = useState<Message[]>([]);
     const [phase, setPhase] = useState<Phase>('idle');
     const [stream, setStream] = useState('');
@@ -568,6 +652,7 @@ const useConversation = (base: string, onChanged?: () => void) => {
         let after = startAfter;
         let failures = 0;
         let text = '';
+        let liveNow: Record<string, DelegationItem> = {};
         for (let round = 0; round < 3000 && token.current === mine; round += 1) {
             const controller = new AbortController();
             pollAbort.current = controller;
@@ -595,12 +680,39 @@ const useConversation = (base: string, onChanged?: () => void) => {
                     if (text.trim().length > 0) text += '\n\n';
                 } else if (event.type === 'message.delta' && typeof data.text === 'string') {
                     text += data.text;
-                } else if (event.type === 'tool.started' || event.type === 'delegation.started') {
-                    setActivity(str(data.title) || (event.type === 'tool.started' ? 'Reading Sidecar data' : 'Delegating'));
-                } else if (event.type === 'tool.completed' || event.type === 'delegation.completed') {
+                } else if (event.type === 'tool.started') {
+                    setActivity(str(data.title) || 'Reading Sidecar data');
+                } else if (event.type === 'tool.completed') {
                     setActivity(null);
+                } else if ((event.type === 'delegation.started' || event.type === 'delegation.progress' || event.type === 'delegation.completed') && str(data.delegationId)) {
+                    const id = str(data.delegationId);
+                    const before = liveNow[id];
+                    // A terminal card never regresses: a replayed `started` / `progress` is ignored once it is done.
+                    if (event.type !== 'delegation.completed' && before && isTerminalDelegation(before.status)) continue;
+                    const status: DelegationStatus = event.type === 'delegation.completed' ? delegationStatusOf(data.status) ?? 'completed' : 'running';
+                    const progress = Number.isFinite(Number(data.progress)) ? Math.max(0, Math.min(100, Math.round(Number(data.progress)))) : before?.progress ?? 0;
+                    const merged: DelegationItem = {
+                        key: id,
+                        childThreadId: str(data.childThreadId) || before?.childThreadId || null,
+                        agentId: typeof data.agentId === 'string' ? agentIdOf(data.agentId) : before?.agentId ?? FALLBACK_ID,
+                        delegatedBy: typeof data.delegatedBy === 'string' ? agentIdOf(data.delegatedBy) : before?.delegatedBy ?? null,
+                        title: str(data.title) || before?.title || 'Delegated task',
+                        model: str(data.model) || before?.model || null,
+                        status,
+                        progress: status === 'completed' ? 100 : progress,
+                        summary: str(data.summary) || before?.summary || '',
+                    };
+                    liveNow = { ...liveNow, [id]: merged };
+                    setLive(liveNow);
+                    if (status === 'running') {
+                        const who = names.current ? names.current(merged.agentId) : merged.agentId;
+                        setActivity(`Delegated to ${who}: ${merged.title} (${merged.progress}%)`);
+                    } else {
+                        setActivity(null);
+                    }
                 }
             }
+            if (Array.isArray(body.children)) setChildren(parseThreads(body.children));
             if (events.length > 0) setStream(text);
             if (Number.isFinite(Number(body.lastSeq))) after = Math.max(after, Number(body.lastSeq));
 
@@ -627,6 +739,46 @@ const useConversation = (base: string, onChanged?: () => void) => {
         }
     }, [base]);
 
+    /**
+     * While this (idle) conversation has delegated children that still own a live run, follow each of them in the background so
+     * the Delegation Cards go Running -> Done without a manual refresh. Aborted on unmount / thread switch / new send.
+     */
+    const activeChildKey = children.filter(child => child.active_run_id).map(child => `${child.id}:${child.active_run_id}`).join('|');
+    const parentId = thread?.id ?? null;
+    const parentBusy = Boolean(thread?.active_run_id);
+    useEffect(() => {
+        if (!parentId || parentBusy || phase !== 'idle' || activeChildKey.length === 0) return undefined;
+        const controller = new AbortController();
+        const targets = children.filter(child => child.active_run_id);
+        const follow = async (child: Thread) => {
+            let after = child.last_event_seq;
+            let failures = 0;
+            for (let round = 0; round < 600 && !controller.signal.aborted; round += 1) {
+                const result = await api(`${base}/threads/${enc(child.id)}/runs/${enc(child.active_run_id!)}/poll?after=${after}`, { signal: controller.signal });
+                if (controller.signal.aborted) return;
+                if (!result.ok || !isRecord(result.body)) {
+                    failures += 1;
+                    if (failures >= 5) return;
+                    await sleep(1500 * failures);
+                    continue;
+                }
+                failures = 0;
+                if (Number.isFinite(Number(result.body.lastSeq))) after = Math.max(after, Number(result.body.lastSeq));
+                if (result.body.done === true) {
+                    const refreshed = await api(`${base}/threads/${enc(parentId)}`, { signal: controller.signal });
+                    if (controller.signal.aborted) return;
+                    if (refreshed.ok && isRecord(refreshed.body)) setChildren(parseThreads(refreshed.body.children));
+                    changed.current?.();
+                    return;
+                }
+                await sleep(800);
+            }
+        };
+        void Promise.all(targets.map(follow));
+        return () => controller.abort();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [base, parentId, parentBusy, phase, activeChildKey]);
+
     const open = useCallback(async (id: string): Promise<boolean> => {
         const mine = ++token.current;
         abortPoll();
@@ -634,17 +786,22 @@ const useConversation = (base: string, onChanged?: () => void) => {
         setError(null);
         setStream('');
         setActivity(null);
+        setLive({});
         const result = await api(`${base}/threads/${enc(id)}`);
         if (token.current !== mine) return false;
         const loaded = result.ok && isRecord(result.body) ? parseThread(result.body.item) : null;
         if (!loaded) {
             setThread(null);
+            setChildren([]);
+            setParent(null);
             setMessages([]);
             setPhase('idle');
             setError(errorCode(result));
             return false;
         }
         setThread(loaded);
+        setChildren(isRecord(result.body) ? parseThreads(result.body.children) : []);
+        setParent(isRecord(result.body) ? parseParent(result.body.parent) : null);
         setMessages(isRecord(result.body) && Array.isArray(result.body.messages)
             ? result.body.messages.map(parseMessage).filter((item): item is Message => item !== null) : []);
         if (loaded.active_run_id) {
@@ -660,6 +817,9 @@ const useConversation = (base: string, onChanged?: () => void) => {
         token.current += 1;
         abortPoll();
         setThread(null);
+        setChildren([]);
+        setParent(null);
+        setLive({});
         setMessages([]);
         setStream('');
         setActivity(null);
@@ -674,6 +834,7 @@ const useConversation = (base: string, onChanged?: () => void) => {
         abortPoll();
         setError(null);
         setStream('');
+        setLive({});
         setPhase('sending');
 
         let current = threadRef.current;
@@ -727,6 +888,7 @@ const useConversation = (base: string, onChanged?: () => void) => {
             return;
         }
         appendOnce(parseMessage(body.assistantMessage));
+        if (Array.isArray(body.children)) setChildren(parseThreads(body.children));
         setPhase('idle');
         celebrate();
         changed.current?.();
@@ -761,7 +923,8 @@ const useConversation = (base: string, onChanged?: () => void) => {
         changed.current?.();
     }, [base, poll]);
 
-    return { thread, messages, phase, stream, activity, error, flash, setError, open, reset, send, cancel };
+    const delegations = useMemo(() => mergeDelegations(children, live), [children, live]);
+    return { thread, messages, phase, stream, activity, error, flash, children, parent, delegations, setError, open, reset, send, cancel };
 };
 
 const deriveAvatarState = (input: { configured: boolean | null; phase: Phase; activity: string | null; error: string | null; flash: boolean }): AvatarState => {
@@ -925,6 +1088,92 @@ const Markdown = ({ text }: { text: string }) => {
     );
 };
 
+/* ---- Delegation cards ---- */
+
+const STATUS_TONE: Record<DelegationStatus, string> = { queued: T.muted, running: '#7dd3fc', completed: T.ok, failed: T.danger, cancelled: T.warn };
+
+const StatusPillSmall = ({ status, progress }: { status: DelegationStatus | null; progress: number }) => {
+    const label = delegationBadge(status, progress);
+    if (!status || !label) return null;
+    return (
+        <span
+            className={status === 'running' ? 'sai-pulse' : undefined}
+            style={{ flexShrink: 0, fontSize: 10.5, fontWeight: 600, padding: '0 7px', borderRadius: 999, border: `1px solid ${STATUS_TONE[status]}88`, color: STATUS_TONE[status], whiteSpace: 'nowrap' }}
+        >
+            {label}
+        </span>
+    );
+};
+
+type DelegationCardsProps = {
+    items: readonly DelegationItem[];
+    lookup: (id: unknown) => AgentInfo;
+    /** Open a child thread inside the workspace. Without it each card links to `/p/plugin.ai?thread=<id>`. */
+    onOpen?: (threadId: string) => void;
+    compact?: boolean;
+};
+
+/** "Delegated Threads": one card per delegated task — parent → specialist, task, model, live progress and an "Open thread →" action. */
+const DelegationCards = ({ items, lookup, onOpen, compact = false }: DelegationCardsProps) => {
+    if (items.length === 0) return null;
+    return (
+        <section aria-label="Delegated threads" data-testid="delegated-threads" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div style={{ fontSize: 11, fontWeight: 600, letterSpacing: '.06em', textTransform: 'uppercase', color: T.muted }}>Delegated threads · {items.length}</div>
+            {items.map(item => {
+                const specialist = lookup(item.agentId);
+                const by = item.delegatedBy ? lookup(item.delegatedBy) : null;
+                const open = item.childThreadId;
+                return (
+                    <article
+                        key={item.key}
+                        data-delegation-status={item.status}
+                        style={{ display: 'flex', gap: 10, alignItems: 'flex-start', padding: compact ? 8 : 10, borderRadius: 12, background: T.panel, border: `1px solid ${specialist.accentColor}66`, borderLeft: `3px solid ${specialist.accentColor}` }}
+                    >
+                        <AgentAvatar agent={specialist} state={delegationAvatarState(item.status)} size={compact ? 36 : 44} />
+                        <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 12, fontWeight: 600 }}>
+                                <span style={{ color: by?.accentColor ?? T.muted }}>{by?.displayName ?? 'Delegated'}</span>
+                                <span aria-hidden="true" style={{ color: T.dim }}>→</span>
+                                <span style={{ color: specialist.accentColor }}>{specialist.displayName}</span>
+                                <ModelBadge model={item.model} />
+                                <StatusPillSmall status={item.status} progress={item.progress} />
+                            </div>
+                            <div style={{ fontSize: 13.5, color: T.text, overflowWrap: 'anywhere' }}>{item.title}</div>
+                            <div role="progressbar" aria-label={`${item.title} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={item.progress} style={{ height: 5, borderRadius: 999, background: T.raised, overflow: 'hidden' }}>
+                                <div style={{ width: `${item.progress}%`, height: '100%', background: STATUS_TONE[item.status], transition: 'width .4s ease' }} />
+                            </div>
+                            {item.summary ? <div style={{ fontSize: 12, color: T.muted, overflowWrap: 'anywhere', display: '-webkit-box', WebkitLineClamp: compact ? 2 : 3, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{item.summary}</div> : null}
+                            {open ? (
+                                onOpen ? (
+                                    <button type="button" onClick={() => onOpen(open)} style={{ alignSelf: 'flex-start', background: 'transparent', border: 0, padding: 0, color: '#7dd3fc', cursor: 'pointer', fontSize: 12.5, fontWeight: 600 }}>Open thread →</button>
+                                ) : (
+                                    <a href={threadHref(open)} style={{ alignSelf: 'flex-start', color: '#7dd3fc', fontSize: 12.5, fontWeight: 600, textDecoration: 'none' }}>Open thread →</a>
+                                )
+                            ) : null}
+                        </div>
+                    </article>
+                );
+            })}
+        </section>
+    );
+};
+
+/** Shown at the top of a child thread: who delegated it, from which conversation, its status, and the way back. */
+const ChildBanner = ({ thread, parent, lookup, onBack }: { thread: Thread; parent: ParentInfo | null; lookup: (id: unknown) => AgentInfo; onBack: (parentId: string) => void }) => {
+    if (!thread.parent_thread_id) return null;
+    const by = thread.delegated_by_agent_id ? lookup(thread.delegated_by_agent_id) : parent ? lookup(parent.agent_id) : null;
+    return (
+        <div role="note" data-testid="child-banner" style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 12, padding: '8px 12px', borderRadius: 12, border: `1px solid ${T.borderHi}`, background: T.panel }}>
+            <div style={{ minWidth: 0, flex: 1, fontSize: 13, color: T.text }}>
+                Delegated by <strong style={{ color: by?.accentColor ?? T.text }}>{by?.displayName ?? 'a teammate'}</strong>
+                {parent ? <> from “<span style={{ overflowWrap: 'anywhere' }}>{parent.title}</span>”</> : null}
+            </div>
+            <StatusPillSmall status={thread.delegation_status} progress={thread.delegation_progress} />
+            <button type="button" className="app-secondary-button app-touch-target" onClick={() => onBack(thread.parent_thread_id!)} style={{ whiteSpace: 'nowrap' }}>← Back to parent</button>
+        </div>
+    );
+};
+
 /* ---- Transcript ---- */
 
 type TranscriptProps = {
@@ -935,14 +1184,17 @@ type TranscriptProps = {
     activity: string | null;
     phase: Phase;
     compact?: boolean;
+    delegations?: readonly DelegationItem[];
+    onOpenThread?: (threadId: string) => void;
 };
 
-const Transcript = ({ agent, lookup, messages, stream, activity, phase, compact = false }: TranscriptProps) => {
+const Transcript = ({ agent, lookup, messages, stream, activity, phase, compact = false, delegations = [], onOpenThread }: TranscriptProps) => {
     const endRef = useRef<HTMLDivElement | null>(null);
     useEffect(() => {
         endRef.current?.scrollIntoView?.({ block: 'end' });
-    }, [messages.length, stream, phase, activity]);
+    }, [messages.length, stream, phase, activity, delegations.length]);
     const busy = phase === 'running' || phase === 'sending';
+    const runningLink = onOpenThread ? undefined : delegations.find(item => item.status === 'running' && item.childThreadId)?.childThreadId ?? undefined;
     return (
         <div style={{ display: 'flex', flexDirection: 'column', gap: compact ? 10 : 14 }}>
             {messages.map(message => {
@@ -964,6 +1216,7 @@ const Transcript = ({ agent, lookup, messages, stream, activity, phase, compact 
                     </div>
                 );
             })}
+            <DelegationCards items={delegations} lookup={lookup} onOpen={onOpenThread} compact={compact} />
             {busy ? (
                 <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
                     <AgentFace agent={agent} size={compact ? 26 : 30} />
@@ -971,6 +1224,7 @@ const Transcript = ({ agent, lookup, messages, stream, activity, phase, compact 
                         <div style={{ fontSize: 11, color: agent.accentColor, fontWeight: 600, marginBottom: 2 }}>{agent.displayName}</div>
                         {stream ? <Markdown text={stream} /> : null}
                         <div className="sai-pulse" style={{ fontSize: 12, color: T.muted, marginTop: stream ? 6 : 0 }}>{activity ?? (stream ? 'Writing…' : 'Thinking…')}</div>
+                        {runningLink ? <a href={threadHref(runningLink)} style={{ fontSize: 12, color: '#7dd3fc', textDecoration: 'none' }}>Open delegated thread →</a> : null}
                     </div>
                 </div>
             ) : null}
@@ -1125,7 +1379,7 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
     const { roster, lookup } = useAgents(base);
     const agent = activeAgent(roster, chosenId);
     const agentId = agent.id;
-    const conversation = useConversation(base);
+    const conversation = useConversation(base, undefined, id => lookup(id).displayName);
     const { open: openThread, reset, thread } = conversation;
     const loadedFor = useRef<AgentId | null>(null);
     const pageContext = useMemo(() => parsePageContext(currentPath), [currentPath]);
@@ -1244,7 +1498,7 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
                                 <PromptChips agent={agent} compact onPick={send} />
                             </div>
                         ) : (
-                            <Transcript agent={agent} lookup={lookup} messages={conversation.messages} stream={conversation.stream} activity={conversation.activity} phase={conversation.phase} compact />
+                            <Transcript agent={agent} lookup={lookup} messages={conversation.messages} stream={conversation.stream} activity={conversation.activity} phase={conversation.phase} compact delegations={conversation.delegations} />
                         )}
                     </div>
 
@@ -2250,7 +2504,7 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
         return items;
     }, [base]);
 
-    const conversation = useConversation(base, () => { void loadThreads(); });
+    const conversation = useConversation(base, () => { void loadThreads(); }, id => lookup(id).displayName);
     const { open: openThread, reset, thread } = conversation;
 
     // First paint: the user's conversations with the newest one open, and whether this user may configure the plugin.
@@ -2258,6 +2512,17 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
         let cancelled = false;
         void (async () => {
             const items = await loadThreads();
+            // `?thread=<id>` deep-links a thread (e.g. a delegated child opened from the floating overlay).
+            let wanted: string | null = null;
+            try { wanted = new URLSearchParams(window.location.search).get('thread'); } catch { wanted = null; }
+            if (wanted && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(wanted)) {
+                if (cancelled) return;
+                if (await openThread(wanted)) {
+                    const known = items.find(item => item.id === wanted);
+                    if (known) setChosenId(known.agent_id);
+                    return;
+                }
+            }
             if (cancelled || items.length === 0) return;
             if (await openThread(items[0].id)) setChosenId(items[0].agent_id);
         })();
@@ -2295,6 +2560,40 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
         void openThread(item.id);
     };
 
+    /** Opens a thread by id (a delegation card's "Open thread →", or "← Back to parent"), keeping the character in step. */
+    const openById = (id: string) => {
+        setConfirmDelete(null);
+        setNotice(null);
+        void (async () => {
+            const known = threads.find(item => item.id === id);
+            if (known) setChosenId(known.agent_id);
+            const opened = await openThread(id);
+            if (!opened) return;
+            if (!known) void loadThreads().then(items => {
+                const found = items.find(item => item.id === id);
+                if (found) setChosenId(found.agent_id);
+            });
+        })();
+    };
+
+    // Sidebar tree: top-level threads, each followed by the threads it delegated; a child whose parent is gone stands alone.
+    const tree = useMemo(() => {
+        const ids = new Set(threads.map(item => item.id));
+        const kids = new Map<string, Thread[]>();
+        const top: Array<{ thread: Thread; orphan: boolean }> = [];
+        for (const item of threads) {
+            if (item.parent_thread_id && ids.has(item.parent_thread_id)) {
+                const list = kids.get(item.parent_thread_id) ?? [];
+                list.push(item);
+                kids.set(item.parent_thread_id, list);
+            } else {
+                top.push({ thread: item, orphan: item.parent_thread_id !== null || item.delegation_status !== null });
+            }
+        }
+        for (const list of kids.values()) list.sort((a, b) => a.created_at.localeCompare(b.created_at));
+        return { top, kids };
+    }, [threads]);
+
     const removeThread = async (item: Thread) => {
         if (confirmDelete !== item.id) {
             setConfirmDelete(item.id);
@@ -2315,6 +2614,60 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
         setDraft('');
         setNotice(null);
         void conversation.send(text, { agentId, includeContext: flags });
+    };
+
+    const renderRow = (item: Thread, depth: number, orphan: boolean) => {
+        const child = depth > 0;
+        const active = item.id === thread?.id;
+        const specialist = lookup(item.agent_id);
+        const badge = delegationBadge(item.delegation_status, item.delegation_progress);
+        return (
+            <li
+                key={item.id}
+                data-thread-depth={depth}
+                style={{ display: 'flex', alignItems: 'center', gap: 2, borderRadius: 10, background: active ? T.raised : 'transparent', ...(child ? { marginLeft: 14 + (depth - 1) * 10, borderLeft: `2px solid ${specialist.accentColor}88`, borderRadius: '2px 10px 10px 2px' } : {}) }}
+            >
+                {child ? <span aria-hidden="true" style={{ width: 8, height: 2, background: `${specialist.accentColor}88`, marginLeft: -2, flexShrink: 0 }} /> : null}
+                {child ? <span style={{ flexShrink: 0, marginLeft: 4 }}><AgentAvatar agent={specialist} state={delegationAvatarState(item.delegation_status)} size={22} /></span> : null}
+                <button
+                    type="button"
+                    onClick={() => pickThread(item)}
+                    aria-current={active ? 'true' : undefined}
+                    style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2, padding: child ? '5px 6px' : '7px 8px', background: 'transparent', border: 0, color: T.text, cursor: 'pointer', textAlign: 'left' }}
+                >
+                    <span style={{ fontSize: child ? 12.5 : 13.5, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.title}</span>
+                    <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: T.muted }}>
+                        <span style={{ padding: '0 7px', borderRadius: 999, border: `1px solid ${specialist.accentColor}88`, color: specialist.accentColor, fontWeight: 600 }}>{specialist.displayName}</span>
+                        {child || orphan ? <StatusPillSmall status={item.delegation_status} progress={item.delegation_progress} /> : null}
+                        {orphan ? <span style={{ padding: '0 6px', borderRadius: 999, border: `1px solid ${T.borderHi}`, color: T.dim }}>Delegated</span> : null}
+                        {item.active_run_id ? <span className="sai-pulse">writing…</span> : badge && child ? null : relativeTime(item.updated_at)}
+                    </span>
+                </button>
+                <button
+                    type="button"
+                    onClick={() => void removeThread(item)}
+                    aria-label={confirmDelete === item.id ? `Confirm delete ${item.title}` : `Delete ${item.title}`}
+                    title={confirmDelete === item.id ? 'Click again to delete' : 'Delete'}
+                    style={{ flexShrink: 0, margin: 2, padding: confirmDelete === item.id ? '4px 8px' : 6, background: confirmDelete === item.id ? '#7f1d1d' : 'transparent', border: 0, borderRadius: 8, color: confirmDelete === item.id ? '#fecaca' : T.dim, cursor: 'pointer', fontSize: 12 }}
+                >
+                    {confirmDelete === item.id ? 'Delete?' : <Icon path={ICON.trash} size={14} />}
+                </button>
+            </li>
+        );
+    };
+
+    /** One thread plus everything it delegated, recursively (children, grandchildren, ...), capped at depth 4 with a cycle guard. */
+    const MAX_TREE_DEPTH = 4;
+    const renderThreadBranch = (item: Thread, depth: number, orphan: boolean, visited: Set<string> = new Set()): ReactNode => {
+        if (visited.has(item.id)) return null;
+        visited.add(item.id);
+        const descendants = depth < MAX_TREE_DEPTH ? tree.kids.get(item.id) ?? [] : [];
+        return (
+            <Fragment key={item.id}>
+                {renderRow(item, depth, orphan)}
+                {descendants.map(kid => renderThreadBranch(kid, depth + 1, false, visited))}
+            </Fragment>
+        );
     };
 
     const importLegacy = async () => {
@@ -2377,34 +2730,7 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                     {listState === 'error' ? <p style={{ padding: 12, fontSize: 13, color: T.danger }}>{errorCopy('unavailable')}</p> : null}
                     {listState === 'ready' && threads.length === 0 ? <p style={{ padding: 12, fontSize: 13, color: T.muted }}>No conversations yet. Pick a character and say hello.</p> : null}
                     <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
-                        {threads.map(item => {
-                            const active = item.id === thread?.id;
-                            return (
-                                <li key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 2, borderRadius: 10, background: active ? T.raised : 'transparent' }}>
-                                    <button
-                                        type="button"
-                                        onClick={() => pickThread(item)}
-                                        aria-current={active ? 'true' : undefined}
-                                        style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2, padding: '7px 8px', background: 'transparent', border: 0, color: T.text, cursor: 'pointer', textAlign: 'left' }}
-                                    >
-                                        <span style={{ fontSize: 13.5, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.title}</span>
-                                        <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: T.muted }}>
-                                            <span style={{ padding: '0 7px', borderRadius: 999, border: `1px solid ${lookup(item.agent_id).accentColor}88`, color: lookup(item.agent_id).accentColor, fontWeight: 600 }}>{lookup(item.agent_id).displayName}</span>
-                                            {item.active_run_id ? <span className="sai-pulse">writing…</span> : relativeTime(item.updated_at)}
-                                        </span>
-                                    </button>
-                                    <button
-                                        type="button"
-                                        onClick={() => void removeThread(item)}
-                                        aria-label={confirmDelete === item.id ? `Confirm delete ${item.title}` : `Delete ${item.title}`}
-                                        title={confirmDelete === item.id ? 'Click again to delete' : 'Delete'}
-                                        style={{ flexShrink: 0, margin: 2, padding: confirmDelete === item.id ? '4px 8px' : 6, background: confirmDelete === item.id ? '#7f1d1d' : 'transparent', border: 0, borderRadius: 8, color: confirmDelete === item.id ? '#fecaca' : T.dim, cursor: 'pointer', fontSize: 12 }}
-                                    >
-                                        {confirmDelete === item.id ? 'Delete?' : <Icon path={ICON.trash} size={14} />}
-                                    </button>
-                                </li>
-                            );
-                        })}
+                        {tree.top.map(entry => renderThreadBranch(entry.thread, 0, entry.orphan))}
                     </ul>
                 </div>
             </aside>
@@ -2441,14 +2767,15 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
 
                 <div className="sai-scroll" style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 16 }}>
                     {conversation.phase === 'loading' ? <p style={{ fontSize: 13, color: T.muted }}>Loading conversation…</p> : null}
-                    {showEmpty ? (
+                    {thread ? <ChildBanner thread={thread} parent={conversation.parent} lookup={lookup} onBack={openById} /> : null}
+                    {showEmpty && conversation.delegations.length === 0 ? (
                         <div style={{ maxWidth: 560, margin: '24px auto', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14, textAlign: 'center' }}>
                             <AgentAvatar agent={agent} state={avatarState === 'idle' ? 'excited' : avatarState} size={120} />
                             <div style={{ fontSize: 15, lineHeight: 1.55, color: T.muted }}>{agent.greeting}</div>
                             <div style={{ display: 'flex', justifyContent: 'center' }}><PromptChips agent={agent} onPick={send} /></div>
                         </div>
                     ) : (
-                        <Transcript agent={agent} lookup={lookup} messages={conversation.messages} stream={conversation.stream} activity={conversation.activity} phase={conversation.phase} />
+                        <Transcript agent={agent} lookup={lookup} messages={conversation.messages} stream={conversation.stream} activity={conversation.activity} phase={conversation.phase} delegations={conversation.delegations} onOpenThread={openById} />
                     )}
                 </div>
 

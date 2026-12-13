@@ -385,6 +385,7 @@ const iso = (column: string) => `to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-
 /** A `pending:` reservation token is internal: the browser (and every handler check) sees "no active run" until a real run is bound. */
 const THREAD_COLUMNS = `t.id, t.title, t.model, t.status, t.agent_id,
     CASE WHEN t.active_run_id LIKE 'pending:%' THEN NULL ELSE t.active_run_id END AS active_run_id, t.last_event_seq,
+    t.parent_thread_id, t.delegation_id, t.delegated_by_agent_id, t.delegation_status, t.delegation_progress, t.delegation_summary,
     ${iso('t.created_at')} AS created_at, ${iso('t.updated_at')} AS updated_at`;
 
 const MESSAGE_COLUMNS = `m.id, m.thread_id, m.role, m.content, m.agent_id, ${iso('m.created_at')} AS created_at`;
@@ -447,6 +448,24 @@ const findThread = async (tx: SqlExecutor, threadId: string, userId: string) => 
         `SELECT ${THREAD_COLUMNS} FROM ai_threads t WHERE t.id = $1 AND t.user_id = $2 LIMIT 1`,
         [threadId, userId],
     );
+    return rows[0] ?? null;
+};
+
+/** Child threads (delegated tasks) of one owned thread, oldest first. Owner-filtered like everything else. */
+const MAX_CHILDREN = 100;
+const listChildren = async (tx: SqlExecutor, threadId: string, userId: string) =>
+    tx.query(
+        `SELECT ${THREAD_COLUMNS} FROM ai_threads t
+          WHERE t.parent_thread_id = $1 AND t.user_id = $2
+          ORDER BY t.created_at ASC, t.id ASC LIMIT ${MAX_CHILDREN}`,
+        [threadId, userId],
+    );
+
+/** The compact parent of a child thread (`null` when this thread is top level or the parent is gone / not owned). */
+const findParent = async (tx: SqlExecutor, thread: Record<string, unknown>, userId: string) => {
+    const parentId = safeId(thread.parent_thread_id);
+    if (!parentId) return null;
+    const rows = await tx.query('SELECT t.id, t.title, t.agent_id FROM ai_threads t WHERE t.id = $1 AND t.user_id = $2 LIMIT 1', [parentId, userId]);
     return rows[0] ?? null;
 };
 
@@ -788,20 +807,39 @@ const contextAsSystemMessage = (items: readonly ContextItem[]): string | null =>
  * The key is only ever placed in the outbound `authorization` header: it is not logged, not returned and not included in
  * any error. Upstream failures collapse to fixed codes so no provider text reaches the browser.
  */
-const completeChat = async (
+type ToolCall = { id: string; name: string; arguments: string };
+type OpenRouterMessage =
+    | { role: ChatRole; content: string }
+    | { role: 'assistant'; content: string | null; tool_calls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }> }
+    | { role: 'tool'; tool_call_id: string; content: string };
+type OpenRouterTool = { type: 'function'; function: { name: string; description: string; parameters: Record<string, unknown> } };
+
+const completeChatRaw = async (
     apiKey: string,
     model: string,
-    messages: ReadonlyArray<{ role: ChatRole; content: string }>,
+    messages: ReadonlyArray<OpenRouterMessage>,
     signal?: AbortSignal,
-): Promise<{ ok: true; content: string } | { ok: false; error: string }> => {
+    tools?: readonly OpenRouterTool[],
+    toolChoice?: 'none',
+): Promise<{ ok: true; content: string | null; toolCalls: ToolCall[] } | { ok: false; error: string }> => {
+    const send = (withTools: boolean) => fetch(OPENROUTER_CHAT_URL, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify({
+            model,
+            messages,
+            ...(withTools && tools && tools.length > 0 ? { tools, ...(toolChoice ? { tool_choice: toolChoice } : {}) } : {}),
+        }),
+        signal,
+    });
     let response: Response;
     try {
-        response = await fetch(OPENROUTER_CHAT_URL, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
-            body: JSON.stringify({ model, messages }),
-            signal,
-        });
+        response = await send(true);
+        // A model/endpoint without tool-calling support answers 400/404/422: retry once as plain chat so ordinary chat never breaks.
+        if (!response.ok && tools && tools.length > 0 && (response.status === 400 || response.status === 404 || response.status === 422)) {
+            await response.body?.cancel().catch(() => undefined);
+            response = await send(false);
+        }
     } catch {
         return { ok: false, error: 'ai_upstream_error' };
     }
@@ -812,8 +850,27 @@ const completeChat = async (
     const first = choices.length > 0 && isRecord(choices[0]) ? choices[0] : null;
     const message = first && isRecord(first.message) ? first.message : null;
     const content = message && typeof message.content === 'string' ? message.content : null;
-    if (content === null) return { ok: false, error: 'ai_empty_response' };
-    return { ok: true, content };
+    const toolCalls: ToolCall[] = [];
+    if (message && Array.isArray(message.tool_calls)) {
+        for (const call of message.tool_calls) {
+            const fn = isRecord(call) && isRecord(call.function) ? call.function : null;
+            if (!isRecord(call) || !fn || typeof call.id !== 'string' || typeof fn.name !== 'string') continue;
+            toolCalls.push({ id: call.id.slice(0, 128), name: fn.name.slice(0, 64), arguments: typeof fn.arguments === 'string' ? fn.arguments.slice(0, 20_000) : '' });
+        }
+    }
+    if (content === null && toolCalls.length === 0) return { ok: false, error: 'ai_empty_response' };
+    return { ok: true, content, toolCalls };
+};
+
+const completeChat = async (
+    apiKey: string,
+    model: string,
+    messages: ReadonlyArray<{ role: ChatRole; content: string }>,
+    signal?: AbortSignal,
+): Promise<{ ok: true; content: string } | { ok: false; error: string }> => {
+    const result = await completeChatRaw(apiKey, model, messages, signal);
+    if (!result.ok) return result;
+    return result.content === null ? { ok: false, error: 'ai_empty_response' } : { ok: true, content: result.content };
 };
 
 /* -------------------------------------------------------------------------- */
@@ -823,8 +880,17 @@ const completeChat = async (
 type RunEvent = {
     seq: number;
     type: string;
-    data: { text?: string; finishReason?: string; code?: string; model?: string; message?: string };
+    data: {
+        text?: string; finishReason?: string; code?: string; model?: string; message?: string;
+        /** `delegation.*` only (allowlisted below); `childThreadId` is attached by this file after the child thread exists. */
+        delegationId?: string; agentId?: string; delegatedBy?: string; depth?: number; title?: string; progress?: number;
+        summary?: string; status?: DelegationStatus; childThreadId?: string;
+    };
 };
+const DELEGATION_STATUSES = ['queued', 'running', 'completed', 'failed', 'cancelled'] as const;
+type DelegationStatus = (typeof DELEGATION_STATUSES)[number];
+const DELEGATION_EVENTS = ['delegation.started', 'delegation.progress', 'delegation.completed'];
+const isDelegationEvent = (type: string): boolean => DELEGATION_EVENTS.includes(type);
 const TERMINAL_EVENTS = ['run.completed', 'run.failed', 'run.cancelled'];
 const RUN_ID = /^[0-9a-f-]{36}$/i;
 
@@ -862,6 +928,23 @@ const projectEvent = (seq: number, type: string, payload: unknown): RunEvent => 
         const safeCode = code && /^[a-z0-9_.-]+$/i.test(code) ? code : 'ai_run_failed';
         data.code = safeCode;
         data.message = FAILURE_MESSAGES[safeCode] ?? GENERIC_FAILURE_MESSAGE;
+    }
+    if (isDelegationEvent(type)) {
+        const delegationId = boundedString(source.delegationId, 128);
+        if (delegationId) data.delegationId = delegationId;
+        const agentId = boundedString(source.agentId, 64);
+        if (agentId && AGENT_SLUG.test(agentId)) data.agentId = agentId;
+        const delegatedBy = boundedString(source.delegatedBy, 64);
+        if (delegatedBy && AGENT_SLUG.test(delegatedBy)) data.delegatedBy = delegatedBy;
+        const depth = Number(source.depth);
+        if (typeof source.depth === 'number' && Number.isInteger(depth) && depth >= 1 && depth <= 5) data.depth = depth;
+        const title = boundedString(source.title, 200);
+        if (title) data.title = title;
+        if (typeof source.progress === 'number' && Number.isFinite(source.progress)) data.progress = Math.max(0, Math.min(100, Math.round(source.progress)));
+        const summary = boundedString(source.summary, 500);
+        if (summary) data.summary = summary;
+        const status = (DELEGATION_STATUSES as readonly unknown[]).includes(source.status) ? (source.status as DelegationStatus) : undefined;
+        if (status) data.status = status;
     }
     return { seq, type: type.slice(0, 40), data };
 };
@@ -1160,7 +1243,9 @@ const getThread = async (raw: unknown) => {
               LIMIT 500`,
             [id, userId],
         );
-        return ok({ item, messages });
+        const children = await listChildren(database, id, userId);
+        const parent = await findParent(database, item, userId);
+        return ok({ item, messages, children, parent });
     } catch {
         return fail(503, 'unavailable');
     }
@@ -1214,6 +1299,361 @@ const capHistory = <T extends { content: string }>(history: readonly T[]): T[] =
     return out;
 };
 
+/* -------------------------------------------------------------------------- */
+/* Delegation: team forwarding, child thread creation, OpenRouter tool calling  */
+/* -------------------------------------------------------------------------- */
+
+/** The six identities `sidecar-ai` can delegate between (`protocol.ts` `AGENT_IDS`). */
+const TEAM_AGENT_IDS = ['dispatcher', 'patch', 'ledger', 'mote', 'spark', 'scribe'] as const;
+const TEAM_IDS_SQL = TEAM_AGENT_IDS.map(id => `'${id}'`).join(',');
+
+type TeamMember = { id: string; displayName: string; systemPrompt: string; model: string | null };
+
+/** Enabled built-in team characters in display order; `[]` when the table is unreadable (delegation is an optional extra). */
+const loadTeamAgents = async (database: SqlExecutor): Promise<TeamMember[]> => {
+    try {
+        const rows = await database.query(
+            `SELECT a.id, a.display_name, a.system_prompt, a.model FROM ai_agents a
+              WHERE a.enabled AND a.id IN (${TEAM_IDS_SQL})
+              ORDER BY a.sort_order ASC, a.created_at ASC, a.id ASC LIMIT 6`,
+        );
+        return rows.flatMap(row => {
+            const id = agentSlug(row.id);
+            if (!id) return [];
+            const model = typeof row.model === 'string' ? row.model.trim() : '';
+            return [{
+                id,
+                displayName: text(row.display_name, 80).trim() || id,
+                systemPrompt: text(row.system_prompt, MAX_AGENT_PROMPT).trim(),
+                model: model.length > 0 && MODEL_ID.test(model) ? model : null,
+            }];
+        });
+    } catch (error) {
+        if (isTxBlocked(error)) throw error;
+        return [];
+    }
+};
+
+/** `team` of `POST /v1/runs` (`protocol.ts:68`): only sent when at least two identities are enabled. */
+const teamPayload = (team: readonly TeamMember[]) => team.length < 2 ? null : team.map(member => ({
+    id: member.id,
+    displayName: member.displayName.slice(0, 80),
+    enabled: true,
+    ...(member.systemPrompt ? { instructions: member.systemPrompt.slice(0, 4000) } : {}),
+    ...(member.model ? { model: member.model.slice(0, 100) } : {}),
+}));
+
+type Character = { id: string; name: string; role: string; systemPrompt: string; model: string | null };
+
+/** Every enabled character (any id) a conversation may delegate to. */
+const loadCharacters = async (database: SqlExecutor): Promise<Character[]> => {
+    try {
+        const rows = await database.query(
+            `SELECT a.id, a.display_name, a.role, a.system_prompt, a.model FROM ai_agents a
+              WHERE a.enabled ORDER BY a.sort_order ASC, a.created_at ASC, a.id ASC LIMIT ${MAX_AGENTS}`,
+        );
+        return rows.flatMap(row => {
+            const id = agentSlug(row.id);
+            if (!id) return [];
+            const model = typeof row.model === 'string' ? row.model.trim() : '';
+            return [{
+                id,
+                name: text(row.display_name, 80).trim() || id,
+                role: text(row.role, 200).trim(),
+                systemPrompt: text(row.system_prompt, MAX_AGENT_PROMPT).trim() || FALLBACK_AGENT.systemPrompt,
+                model: model.length > 0 && MODEL_ID.test(model) ? model : null,
+            }];
+        });
+    } catch (error) {
+        if (isTxBlocked(error)) throw error;
+        return [];
+    }
+};
+
+type ChildSpec = {
+    parentThreadId: string;
+    agentId: string;
+    delegatedBy: string | null;
+    title: string;
+    model: string;
+    task: string;
+    delegationId: string | null;
+    status: DelegationStatus | null;
+};
+
+/** One child thread (owned by `userId`, linked to its parent) plus the task as its first `user` message. `null` = parent not owned. */
+const createChildThread = async (database: SqlExecutor, userId: string, spec: ChildSpec): Promise<string | null> => {
+    const rows = await database.query(
+        `INSERT INTO ai_threads (id, user_id, title, model, status, agent_id, parent_thread_id, delegation_id, delegated_by_agent_id,
+                                 delegation_status, delegation_progress)
+         SELECT gen_random_uuid()::text, $1, $2, $3, 'active', $4, $5, $6, $7, $8, 0
+          WHERE EXISTS (SELECT 1 FROM ai_threads p WHERE p.id = $5 AND p.user_id = $1)
+         RETURNING id`,
+        [userId, spec.title.slice(0, MAX_TITLE) || 'Delegated task', spec.model, spec.agentId, spec.parentThreadId, spec.delegationId, spec.delegatedBy, spec.status],
+    );
+    const id = safeId(rows[0]?.id);
+    if (!id) return null;
+    await database.query(
+        `INSERT INTO ai_messages (id, thread_id, role, content, run_id) VALUES (gen_random_uuid()::text, $1, 'user', $2, $3)`,
+        [id, spec.task.slice(0, MAX_PROMPT), spec.delegationId ? `delegation-start:${spec.delegationId}` : null],
+    );
+    return id;
+};
+
+const DELEGATE_TOOL_NAME = 'delegate_to_character';
+/** At most this many delegations per turn, depth 1 only, all inside one shared deadline (host ceiling is 15 s). */
+const MAX_DELEGATIONS_PER_TURN = 2;
+const DELEGATION_DEADLINE_MS = 11_000;
+const MAX_DELEGATE_TASK = 4000;
+/** A specialist / synthesis call is only started with at least this much of the shared budget left. */
+const MIN_CALL_BUDGET_MS = 1000;
+
+const delegateTool = (others: readonly Character[]): OpenRouterTool => ({
+    type: 'function',
+    function: {
+        name: DELEGATE_TOOL_NAME,
+        description: [
+            'Hand a self-contained task to another character who is better suited to it, and receive their answer.',
+            'Only delegate when a teammate clearly fits; otherwise answer yourself. Available characters:',
+            ...others.map(item => `- ${item.id}: ${item.name}${item.role ? ` (${item.role})` : ''}`),
+        ].join('\n'),
+        parameters: {
+            type: 'object',
+            properties: {
+                character_id: { type: 'string', enum: others.map(item => item.id), description: 'The id of the character to delegate to.' },
+                title: { type: 'string', description: 'A short title (max 80 characters) for the delegated task.' },
+                task: { type: 'string', description: 'The complete task, with all the context the character needs.' },
+            },
+            required: ['character_id', 'task'],
+            additionalProperties: false,
+        },
+    },
+});
+
+/* ---- sidecar-ai backend delegation: ```delegate``` hand-off blocks ---- */
+
+const MAX_HANDOFFS_PER_RUN = 2;
+const HANDOFF_BLOCK = /```delegate[ \t]*\r?\n([\s\S]*?)```/g;
+
+/** Instruction block appended to a ROOT thread's character when >= 2 characters are enabled (depth 1 never gets it). */
+const handoffInstructions = (others: readonly Character[]): string => [
+    '',
+    '## Team delegation',
+    'You work with a team of characters. When part of the request clearly fits a teammate better than you, you may hand it off by adding a fenced block to your reply, exactly in this form:',
+    '```delegate',
+    '{"character_id":"<id>","title":"<short task title>","task":"<clear task instructions with all needed context>"}',
+    '```',
+    'Use at most two such blocks, only when a teammate clearly fits, and still answer the user yourself. Teammates:',
+    ...others.map(item => `- ${item.id}: ${item.name}${item.role ? ` (${item.role})` : ''}`),
+].join('\n');
+
+type Handoff = { target: Character; title: string; task: string };
+
+/** Valid blocks only: an enabled character other than the sender, a non-empty task, at most {@link MAX_HANDOFFS_PER_RUN}. */
+const parseHandoffs = (reply: string, roster: readonly Character[], parentAgentId: string): { handoffs: Handoff[]; cleaned: string } => {
+    const handoffs: Handoff[] = [];
+    const cleaned = reply.replace(HANDOFF_BLOCK, (_whole, body: string) => {
+        if (handoffs.length >= MAX_HANDOFFS_PER_RUN) return '';
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(body.trim());
+        } catch {
+            return '';
+        }
+        const record = isRecord(parsed) ? parsed : {};
+        const targetId = agentSlug(record.character_id);
+        const task = typeof record.task === 'string' ? record.task.trim().slice(0, MAX_DELEGATE_TASK) : '';
+        const target = targetId && targetId !== parentAgentId ? roster.find(item => item.id === targetId) : undefined;
+        if (!target || task.length === 0) return '';
+        const title = (typeof record.title === 'string' ? record.title.replace(/\s+/g, ' ').trim() : '').slice(0, 80) || task.replace(/\s+/g, ' ').slice(0, 80);
+        handoffs.push({ target, title, task });
+        return '';
+    });
+    return { handoffs, cleaned: cleaned.replace(/\n{3,}/g, '\n\n').trim() };
+};
+
+/**
+ * Creates the child thread of one hand-off (idempotent on `(user_id, delegation_id)`) and starts its OWN backend run with the
+ * target's prompt and model (no team, no delegation instructions: depth 1), binding `active_run_id` on the child.
+ */
+const startHandoff = async (input: {
+    database: SqlDatabase;
+    sidecar: SidecarAiConfig;
+    userId: string;
+    parentThreadId: string;
+    parentAgentId: string;
+    delegationId: string;
+    handoff: Handoff;
+    defaultModel: string;
+    signal?: AbortSignal;
+}): Promise<void> => {
+    const { database, userId, handoff } = input;
+    const existing = await database.query(
+        'SELECT id FROM ai_threads WHERE user_id = $1 AND delegation_id = $2 LIMIT 1',
+        [userId, input.delegationId],
+    );
+    if (existing.length > 0) return;
+    const model = handoff.target.model ?? input.defaultModel;
+    const created = await database.query(
+        `INSERT INTO ai_threads (id, user_id, title, model, status, agent_id, parent_thread_id, delegation_id, delegated_by_agent_id,
+                                 delegation_status, delegation_progress)
+         SELECT gen_random_uuid()::text, $1, $2, $3, 'active', $4, $5, $6, $7, 'running', 10
+          WHERE EXISTS (SELECT 1 FROM ai_threads p WHERE p.id = $5 AND p.user_id = $1)
+         ON CONFLICT (user_id, delegation_id) WHERE delegation_id IS NOT NULL DO NOTHING
+         RETURNING id`,
+        [userId, handoff.title.slice(0, MAX_TITLE) || 'Delegated task', model, handoff.target.id, input.parentThreadId, input.delegationId, input.parentAgentId],
+    );
+    const childId = safeId(created[0]?.id);
+    if (!childId) return;
+    const message = await database.query(
+        `INSERT INTO ai_messages (id, thread_id, role, content) VALUES (gen_random_uuid()::text, $1, 'user', $2) RETURNING id`,
+        [childId, handoff.task.slice(0, MAX_PROMPT)],
+    );
+    const userMessageId = typeof message[0]?.id === 'string' ? message[0].id : null;
+
+    const markFailed = () => database.query(
+        `UPDATE ai_threads SET delegation_status = 'failed', delegation_summary = 'Could not start specialist run', updated_at = NOW()
+          WHERE id = $1 AND user_id = $2`,
+        [childId, userId],
+    );
+    const idempotencyKey = crypto.randomUUID();
+    const payload = {
+        agent: { id: handoff.target.id, displayName: handoff.target.name, instructions: handoff.target.systemPrompt },
+        messages: [{ role: 'user', content: handoff.task.slice(0, MAX_PROMPT) }],
+        context: [],
+        model,
+        ref: { threadId: childId, ownerId: userId, ...(userMessageId ? { userMessageId } : {}), runId: crypto.randomUUID() },
+    };
+    const timer = timeoutController(CREATE_RUN_TIMEOUT_MS, input.signal);
+    let runId: string | null = null;
+    try {
+        const response = await sidecarRequest(input.sidecar, 'POST', '/v1/runs', payload, { 'idempotency-key': idempotencyKey }, timer.signal);
+        if (response.ok) {
+            const body: unknown = await response.json().catch(() => null);
+            const id = isRecord(body) ? body.id : null;
+            if (typeof id === 'string' && RUN_ID.test(id)) runId = id.toLowerCase();
+        } else {
+            await response.body?.cancel().catch(() => undefined);
+        }
+    } catch {
+        runId = null;
+    } finally {
+        timer.clear();
+    }
+    if (!runId) {
+        await markFailed();
+        return;
+    }
+    const bound = await database.query(
+        `UPDATE ai_threads SET active_run_id = $3, active_run_idempotency_key = $4, last_event_seq = 0, updated_at = NOW()
+          WHERE id = $1 AND user_id = $2 AND active_run_id IS NULL RETURNING id`,
+        [childId, userId, runId, idempotencyKey],
+    );
+    if (bound.length === 0) await markFailed();
+};
+
+type DelegationRun = { callId: string; content: string };
+
+/**
+ * Executes the model's `delegate_to_character` calls: a real child thread per call, the specialist answered with ITS OWN prompt
+ * and model, the transcript saved on the child and the result handed back as the `tool` message. Depth is 1 (specialists get no
+ * tools); extra calls beyond the cap and invalid targets answer a fixed tool error instead.
+ */
+const runCharacterDelegations = async (input: {
+    database: SqlDatabase;
+    userId: string;
+    apiKey: string;
+    parentThreadId: string;
+    parent: { id: string; name: string };
+    roster: readonly Character[];
+    calls: readonly ToolCall[];
+    defaultModel: string;
+    signal: AbortSignal;
+    /** Milliseconds left in the shared OpenRouter budget; a specialist is only started with >= 1 s left. */
+    budgetLeft: () => number;
+}): Promise<DelegationRun[]> => {
+    type Prepared = { call: ToolCall; target: Character; childId: string; delegationId: string; task: string; model: string };
+    const results = new Map<string, string>();
+    const prepared: Prepared[] = [];
+    let accepted = 0;
+    for (const call of input.calls) {
+        if (call.name !== DELEGATE_TOOL_NAME) {
+            results.set(call.id, 'Error: unknown tool.');
+            continue;
+        }
+        if (accepted >= MAX_DELEGATIONS_PER_TURN) {
+            results.set(call.id, 'Error: delegation limit reached for this turn. Answer with what you have.');
+            continue;
+        }
+        let args: unknown;
+        try {
+            args = JSON.parse(call.arguments);
+        } catch {
+            args = null;
+        }
+        const record = isRecord(args) ? args : {};
+        const targetId = agentSlug(record.character_id);
+        const task = typeof record.task === 'string' ? record.task.trim().slice(0, MAX_DELEGATE_TASK) : '';
+        const target = targetId && targetId !== input.parent.id ? input.roster.find(item => item.id === targetId) : undefined;
+        if (!target || task.length === 0) {
+            results.set(call.id, 'Error: unknown character or empty task.');
+            continue;
+        }
+        accepted += 1;
+        const title = (typeof record.title === 'string' ? record.title.replace(/\s+/g, ' ').trim() : '').slice(0, 80) || task.replace(/\s+/g, ' ').slice(0, 80);
+        const delegationId = crypto.randomUUID();
+        const model = target.model ?? input.defaultModel;
+        const childId = await createChildThread(input.database, input.userId, {
+            parentThreadId: input.parentThreadId, agentId: target.id, delegatedBy: input.parent.id, title, model, task, delegationId, status: 'running',
+        });
+        if (!childId) {
+            results.set(call.id, 'Error: the delegated thread could not be created.');
+            continue;
+        }
+        prepared.push({ call, target, childId, delegationId, task, model });
+    }
+
+    // The specialists work in parallel inside the shared deadline.
+    const answers = await Promise.all(prepared.map(async item => {
+        if (input.budgetLeft() < MIN_CALL_BUDGET_MS) return { ok: false as const, error: 'ai_budget_exhausted' };
+        return completeChatRaw(
+            input.apiKey,
+            item.model,
+            [
+                { role: 'system', content: `${item.target.systemPrompt}\n\nYou were delegated this task by ${input.parent.name}. Reply with the finished result only.` },
+                { role: 'user', content: item.task },
+            ],
+            input.signal,
+        );
+    }));
+
+    for (const [index, item] of prepared.entries()) {
+        const answer = answers[index]!;
+        const reply = answer.ok && answer.content ? text(answer.content, MAX_REPLY).trim() : '';
+        if (reply.length > 0) {
+            await input.database.query(
+                `INSERT INTO ai_messages (id, thread_id, role, content, agent_id, run_id)
+                 VALUES (gen_random_uuid()::text, $1, 'assistant', $2, $3, $4)
+                 ON CONFLICT (thread_id, run_id) WHERE run_id IS NOT NULL DO NOTHING`,
+                [item.childId, reply, item.target.id, `delegation:${item.delegationId}`],
+            );
+            await input.database.query(
+                `UPDATE ai_threads SET delegation_status = 'completed', delegation_progress = 100, delegation_summary = $3, updated_at = NOW()
+                  WHERE id = $1 AND user_id = $2`,
+                [item.childId, input.userId, reply.replace(/\s+/g, ' ').slice(0, 200)],
+            );
+            results.set(item.call.id, reply.slice(0, MAX_DELEGATE_TASK));
+        } else {
+            await input.database.query(
+                `UPDATE ai_threads SET delegation_status = 'failed', delegation_summary = $3, updated_at = NOW() WHERE id = $1 AND user_id = $2`,
+                [item.childId, input.userId, `${item.target.name} could not answer.`],
+            );
+            results.set(item.call.id, `Error: ${item.target.name} could not answer. Answer with what you have.`);
+        }
+    }
+    return input.calls.map(call => ({ callId: call.id, content: results.get(call.id) ?? 'Error: not executed.' }));
+};
+
 /**
  * POST threads/:id/messages — one turn of a conversation.
  *
@@ -1228,6 +1668,7 @@ const capHistory = <T extends { content: string }>(history: readonly T[]): T[] =
  *    neither configured: `503 ai_not_configured`, keeping the stored user message visible.
  */
 const postMessage = async (raw: unknown) => {
+    const startedAt = Date.now();
     const ctx = asContext(raw);
     const database = ctx.db;
     if (!database) return fail(503, 'unavailable');
@@ -1324,15 +1765,22 @@ const postMessage = async (raw: unknown) => {
 
         /* ---- sidecar-ai backend: an asynchronous durable run ---- */
         if (backend.mode === 'sidecar_ai' && backend.sidecar && reservationToken) {
-            // The documented strict v1 body: exactly agent, messages, context, model?, ref (no `team`, no `ref.runId`).
+            // The v1 body: agent, messages, context, model?, ref and (v2.1) `team` (protocol.ts:68) when >= 2 identities are enabled.
             // A character's own model wins over the global default; `agent.model` is deliberately left out (top-level `model` only).
             const effectiveModel = agent.model ?? backend.model ?? null;
+            // Delegation is for root threads only (depth 0): a child thread never delegates further.
+            const isRoot = !thread.parent_thread_id;
+            const team = isRoot ? teamPayload(await loadTeamAgents(database)) : null;
+            const roster = isRoot ? await loadCharacters(database) : [];
+            const others = roster.filter(item => item.id !== agentId);
+            const instructions = roster.length >= 2 && others.length >= 1 ? `${agent.systemPrompt}\n${handoffInstructions(others)}` : agent.systemPrompt;
             const payload = {
-                agent: { id: agentId, displayName: agent.name, instructions: agent.systemPrompt },
+                agent: { id: agentId, displayName: agent.name, instructions },
                 messages: capHistory(history),
                 context: contextItems.map(item => ({ kind: item.kind, label: item.label.slice(0, 300), detail: item.detail ? item.detail.slice(0, 500) : null })),
                 ...(effectiveModel ? { model: effectiveModel } : {}),
-                ref: { threadId, ownerId: userId, userMessageId },
+                ref: { threadId, ownerId: userId, userMessageId, runId: crypto.randomUUID() },
+                ...(team ? { team } : {}),
             };
             const timer = timeoutController(CREATE_RUN_TIMEOUT_MS, ctx.signal);
             let runId: string | null = null;
@@ -1383,10 +1831,48 @@ const postMessage = async (raw: unknown) => {
         // A model chosen for this very thread wins; threads on the stock default follow the configured default model.
         // A character's own model overrides everything; then the thread's model, then the configured default.
         const model = agent.model ?? (threadModel !== DEFAULT_MODEL ? threadModel : backend.model ?? DEFAULT_MODEL);
-        const completion = await completeChat(apiKey, model, messages, ctx.signal);
-        if (!completion.ok) return { status: 503, body: { error: completion.error, userMessage } };
+        // Character-to-character delegation: offered only when another enabled character exists.
+        const roster = await loadCharacters(database);
+        const others = roster.filter(item => item.id !== agentId);
+        const delegationEnabled = roster.length >= 2 && others.length >= 1;
+        const defaultModel = backend.model ?? DEFAULT_MODEL;
+        const budgetLeft = () => startedAt + DELEGATION_DEADLINE_MS - Date.now();
+        const deadline = timeoutController(Math.max(1, budgetLeft()), ctx.signal);
 
-        const reply = text(completion.content, MAX_REPLY).trim();
+        let reply = '';
+        try {
+            const first = await completeChatRaw(apiKey, model, messages, delegationEnabled ? deadline.signal : ctx.signal, delegationEnabled ? [delegateTool(others)] : undefined);
+            if (!first.ok) return { status: 503, body: { error: first.error, userMessage } };
+            const delegations = delegationEnabled ? first.toolCalls.filter(call => call.name === DELEGATE_TOOL_NAME) : [];
+            if (delegations.length === 0) {
+                if (first.content === null) return { status: 503, body: { error: 'ai_empty_response', userMessage } };
+                reply = text(first.content, MAX_REPLY).trim();
+            } else {
+                const results = await runCharacterDelegations({
+                    database, userId, apiKey, parentThreadId: threadId, parent: { id: agentId, name: agent.name }, roster: others,
+                    calls: first.toolCalls, defaultModel, signal: deadline.signal, budgetLeft,
+                });
+                const followUp: OpenRouterMessage[] = [
+                    ...messages,
+                    {
+                        role: 'assistant',
+                        content: first.content,
+                        tool_calls: first.toolCalls.map(call => ({ id: call.id, type: 'function' as const, function: { name: call.name, arguments: call.arguments } })),
+                    },
+                    ...results.map(result => ({ role: 'tool' as const, tool_call_id: result.callId, content: result.content })),
+                ];
+                // Depth 1: the synthesis call keeps `tools` (providers validate the tool history against them) but forbids new calls.
+                // Out of budget: skip it cleanly and fall back to the specialist answers.
+                const final = budgetLeft() >= MIN_CALL_BUDGET_MS
+                    ? await completeChatRaw(apiKey, model, followUp, deadline.signal, [delegateTool(others)], 'none')
+                    : null;
+                const synthesized = final && final.ok && final.content ? text(final.content, MAX_REPLY).trim() : '';
+                const fallback = text(first.content ?? '', MAX_REPLY).trim() || results.filter(item => !item.content.startsWith('Error:')).map(item => item.content).join('\n\n').slice(0, MAX_REPLY).trim();
+                reply = synthesized || fallback;
+            }
+        } finally {
+            deadline.clear();
+        }
         if (reply.length === 0) return { status: 503, body: { error: 'ai_empty_response', userMessage } };
 
         const saved = await inTransaction(database, async tx => {
@@ -1402,11 +1888,12 @@ const postMessage = async (raw: unknown) => {
             await tx.query('UPDATE ai_threads SET updated_at = now() WHERE id = $1 AND user_id = $2', [threadId, userId]);
             const assistantMessage = await findMessage(tx, replyId, userId);
             const latest = await findThread(tx, threadId, userId);
-            return assistantMessage ? { assistantMessage, latest } : null;
+            const children = await listChildren(tx, threadId, userId);
+            return assistantMessage ? { assistantMessage, latest, children } : null;
         });
 
         if (!saved) return { status: 503, body: { error: 'unavailable', userMessage } };
-        return ok({ mode: 'sync', userMessage, assistantMessage: saved.assistantMessage, thread: saved.latest }, 201);
+        return ok({ mode: 'sync', userMessage, assistantMessage: saved.assistantMessage, thread: saved.latest, children: saved.children }, 201);
     } catch (error) {
         if (isTxBlocked(error)) throw error;
         return fail(503, 'unavailable');
@@ -1414,6 +1901,57 @@ const postMessage = async (raw: unknown) => {
         if (reservationToken && !bound) await releaseBinding(database, threadId, userId, reservationToken).catch(() => undefined);
     }
 };
+
+const delegateSchema = z.object({
+    agentId: z.string().regex(AGENT_SLUG),
+    title: z.string().trim().max(MAX_TITLE).optional(),
+    task: z.string().trim().min(1).max(MAX_DELEGATE_TASK),
+}).strict();
+
+/**
+ * POST threads/:id/delegate — manually spin up a child thread for an enabled character, linked to an owned conversation.
+ * The task becomes the child's first message; the user continues the conversation there.
+ */
+const delegateThread = async (raw: unknown) => {
+    const ctx = asContext(raw);
+    const database = ctx.db;
+    if (!database) return fail(503, 'unavailable');
+    const userId = actorUserId(ctx.actor);
+    if (!userId) return fail(401, 'unauthenticated');
+
+    const parentId = safeId(ctx.params?.id);
+    if (!parentId) return fail(400, 'invalid_request');
+    const parsed = delegateSchema.safeParse(ctx.body ?? {});
+    if (!parsed.success) return fail(400, 'invalid_request');
+
+    try {
+        const parent = await findThread(database, parentId, userId);
+        if (!parent) return fail(404, 'not_found');
+        const target = (await loadCharacters(database)).find(item => item.id === parsed.data.agentId);
+        if (!target) return fail(404, 'agent_not_found');
+
+        const backend = secretsOf(ctx) ? await loadBackend(secretsOf(ctx)!) : null;
+        const title = parsed.data.title || parsed.data.task.replace(/\s+/g, ' ').slice(0, 80);
+        const childId = await createChildThread(database, userId, {
+            parentThreadId: parentId,
+            agentId: target.id,
+            delegatedBy: agentSlug(parent.agent_id),
+            title,
+            model: target.model ?? backend?.model ?? DEFAULT_MODEL,
+            task: parsed.data.task,
+            delegationId: null,
+            status: null,
+        });
+        if (!childId) return fail(404, 'not_found');
+        const thread = await findThread(database, childId, userId);
+        return thread ? ok({ thread }, 201) : fail(503, 'unavailable');
+    } catch (error) {
+        if (isTxBlocked(error)) throw error;
+        return fail(503, 'unavailable');
+    }
+};
+
+const secretsOf = (ctx: RouteContext): PluginSecrets | null => (ctx.secrets && typeof ctx.secrets.get === 'function' ? ctx.secrets : null);
 
 /**
  * Ends the run bound to a thread exactly once: the `UPDATE … WHERE active_run_id = $3` is the idempotency gate, and the
@@ -1437,7 +1975,7 @@ const finishRun = async (
         RETURNING id`,
         [threadId, userId, runId, lastSeq],
     );
-    if (!reply) return { assistantMessage: null };
+    if (!reply) return { assistantMessage: null, released: cleared.length > 0 };
     const existing = await tx.query(
         `SELECT ${MESSAGE_COLUMNS}
            FROM ai_messages m JOIN ai_threads t ON t.id = m.thread_id
@@ -1445,17 +1983,145 @@ const finishRun = async (
           LIMIT 1`,
         [threadId, userId, runId],
     );
-    if (existing[0]) return { assistantMessage: existing[0] };
+    if (existing[0]) return { assistantMessage: existing[0], released: cleared.length > 0 };
     // Only the poll that released the run may insert; a run that was cancelled or cleared meanwhile persists nothing.
-    if (cleared.length === 0) return { assistantMessage: null };
+    if (cleared.length === 0) return { assistantMessage: null, released: false };
     const insertedReply = await tx.query(
         `INSERT INTO ai_messages (id, thread_id, role, content, agent_id, run_id)
          VALUES (gen_random_uuid()::text, $1, 'assistant', $2, $3, $4)
          RETURNING id`,
         [threadId, reply, agentId, runId],
     );
-    return { assistantMessage: await findMessage(tx, insertedReply[0]?.id, userId) };
+    return { assistantMessage: await findMessage(tx, insertedReply[0]?.id, userId), released: true };
 });
+
+/* -------------------------------------------------------------------------- */
+/* Delegation: visible child threads                                          */
+/* -------------------------------------------------------------------------- */
+
+/** Terminal delegation states never regress to `running` (a replayed `delegation.started` must not reopen a finished task). */
+const CLOSED_STATUSES_SQL = `('completed','failed','cancelled')`;
+
+/**
+ * Idempotent on `(user_id, delegation_id)`: the first call creates the child thread (plus its initial transcript entry), every
+ * later call (a replayed or out-of-order event) returns the same id. Returns `null` when the parent is not owned / not found.
+ */
+const upsertDelegationThread = async (
+    database: SqlDatabase,
+    userId: string,
+    parentThreadId: string,
+    delegation: { delegationId: string; agentId: string; delegatedBy: string | null; title: string; model: string | null; status: DelegationStatus; progress: number; summary: string | null },
+): Promise<string | null> => {
+    const rows = await database.query(
+        `INSERT INTO ai_threads (id, user_id, title, model, status, agent_id, parent_thread_id, delegation_id, delegated_by_agent_id,
+                                 delegation_status, delegation_progress, delegation_summary)
+         SELECT gen_random_uuid()::text, $1, $2, $3, 'active', $4, $5, $6, $7, $8, $9, $10
+          WHERE EXISTS (SELECT 1 FROM ai_threads p WHERE p.id = $5 AND p.user_id = $1)
+         ON CONFLICT (user_id, delegation_id) WHERE delegation_id IS NOT NULL
+         DO UPDATE SET delegation_status = CASE WHEN ai_threads.delegation_status IN ${CLOSED_STATUSES_SQL}
+                                                THEN ai_threads.delegation_status ELSE EXCLUDED.delegation_status END,
+                       updated_at = NOW()
+         RETURNING id`,
+        [
+            userId, delegation.title.slice(0, MAX_TITLE) || 'Delegated task', delegation.model ?? DEFAULT_MODEL, delegation.agentId, parentThreadId,
+            delegation.delegationId, delegation.delegatedBy, delegation.status, delegation.progress, delegation.summary,
+        ],
+    );
+    const id = safeId(rows[0]?.id);
+    if (!id) return null;
+    // The task as the child's first transcript entry: run-bound, so a replay can never duplicate it.
+    await database.query(
+        `INSERT INTO ai_messages (id, thread_id, role, content, run_id)
+         VALUES (gen_random_uuid()::text, $1, 'user', $2, $3)
+         ON CONFLICT (thread_id, run_id) WHERE run_id IS NOT NULL DO NOTHING`,
+        [id, `Delegated task from ${delegation.delegatedBy ?? 'a teammate'}: ${delegation.title}`.slice(0, MAX_PROMPT), `delegation-start:${delegation.delegationId}`],
+    );
+    return id;
+};
+
+/**
+ * Turns the `delegation.*` events of a poll into real child threads (owned by the actor) and stamps `childThreadId` on each
+ * projected event. Failure-tolerant: a delegation that cannot be materialised never breaks the run itself.
+ */
+const materializeDelegations = async (database: SqlDatabase, userId: string, parentThreadId: string, events: readonly RunEvent[]): Promise<boolean> => {
+    let touched = false;
+    for (const event of events) {
+        if (!isDelegationEvent(event.type)) continue;
+        const d = event.data;
+        if (!d.delegationId) continue;
+        touched = true;
+        try {
+            const childId = await upsertDelegationThread(database, userId, parentThreadId, {
+                delegationId: d.delegationId,
+                agentId: d.agentId ?? FALLBACK_AGENT_ID,
+                delegatedBy: d.delegatedBy ?? null,
+                title: d.title ?? 'Delegated task',
+                model: d.model ?? null,
+                status: event.type === 'delegation.started' ? 'running' : d.status ?? 'running',
+                progress: d.progress ?? 0,
+                summary: d.summary ?? null,
+            });
+            if (!childId) continue;
+            if (event.type === 'delegation.progress') {
+                await database.query(
+                    `UPDATE ai_threads
+                        SET delegation_progress = GREATEST(delegation_progress, $3::int),
+                            delegation_summary = COALESCE($4::text, delegation_summary),
+                            delegation_status = 'running',
+                            updated_at = NOW()
+                      WHERE id = $1 AND user_id = $2
+                        AND (delegation_status IS NULL OR delegation_status NOT IN ${CLOSED_STATUSES_SQL})`,
+                    [childId, userId, d.progress ?? 0, d.summary ?? null],
+                );
+            } else if (event.type === 'delegation.completed') {
+                const status: DelegationStatus = d.status ?? 'completed';
+                await database.query(
+                    `UPDATE ai_threads
+                        SET delegation_status = $3::text,
+                            delegation_progress = CASE WHEN $3::text = 'completed' THEN 100 ELSE delegation_progress END,
+                            delegation_summary = COALESCE($4::text, delegation_summary),
+                            model = COALESCE($5::text, model),
+                            updated_at = NOW()
+                      WHERE id = $1 AND user_id = $2`,
+                    [childId, userId, status, d.summary ?? null, d.model ?? null],
+                );
+                if (d.summary) {
+                    await database.query(
+                        `INSERT INTO ai_messages (id, thread_id, role, content, agent_id, run_id)
+                         VALUES (gen_random_uuid()::text, $1, 'assistant', $2, $3, $4)
+                         ON CONFLICT (thread_id, run_id) WHERE run_id IS NOT NULL DO NOTHING`,
+                        [childId, d.summary, d.agentId ?? null, `delegation:${d.delegationId}`],
+                    );
+                }
+            }
+            event.data.childThreadId = childId;
+        } catch (error) {
+            if (isTxBlocked(error)) throw error;
+        }
+    }
+    return touched;
+};
+
+/** A child thread's own run ended: mirror it onto its delegation card (terminal states are never overwritten). */
+const settleChildDelegation = (
+    database: SqlDatabase,
+    thread: Record<string, unknown>,
+    userId: string,
+    status: 'completed' | 'failed' | 'cancelled',
+    reply: string | null,
+) => {
+    if (!thread.parent_thread_id) return Promise.resolve([]);
+    return database.query(
+        `UPDATE ai_threads
+            SET delegation_status = $3::text,
+                delegation_progress = CASE WHEN $3::text = 'completed' THEN 100 ELSE delegation_progress END,
+                delegation_summary = CASE WHEN $3::text = 'completed' THEN COALESCE($4::text, delegation_summary) ELSE delegation_summary END,
+                updated_at = NOW()
+          WHERE id = $1 AND user_id = $2
+            AND (delegation_status IS NULL OR delegation_status NOT IN ${CLOSED_STATUSES_SQL})`,
+        [thread.id, userId, status, reply ? reply.replace(/\s+/g, ' ').trim().slice(0, 200) : null],
+    );
+};
 
 /**
  * GET threads/:id/runs/:runId/poll?after=N — durable events of the bound backend run.
@@ -1503,6 +2169,7 @@ const pollRun = async (raw: unknown) => {
         if (!fetched.ok) {
             if (fetched.status === 404) {
                 await finishRun(database, threadId, userId, normalizedRun, storedSeq, null, agentId);
+                await settleChildDelegation(database, thread, userId, 'failed', null);
                 return ok({ events: [], lastSeq: storedSeq, done: true, status: 'failed', error: 'run_not_found' });
             }
             return fail(503, fetched.status === 0 ? 'ai_upstream_error' : upstreamError(fetched.status));
@@ -1513,6 +2180,9 @@ const pollRun = async (raw: unknown) => {
         const events = fetched.events;
         const lastSeq = events.length > 0 ? events[events.length - 1]!.seq : after;
         const terminal = fetched.terminal ? events[events.length - 1] : undefined;
+        // Delegations become real child threads; the refreshed `children` ride along whenever one was touched (or the run ended).
+        const touched = await materializeDelegations(database, userId, threadId, events);
+        const childrenExtra = async (force: boolean) => (touched || force ? { children: await listChildren(database, threadId, userId) } : {});
 
         const keepRunning = async (visible: readonly RunEvent[], seq: number) => {
             if (seq > storedSeq) {
@@ -1522,7 +2192,7 @@ const pollRun = async (raw: unknown) => {
                     [threadId, userId, normalizedRun, seq],
                 );
             }
-            return ok({ events: visible, lastSeq: seq, done: false, status: 'running' });
+            return ok({ events: visible, lastSeq: seq, done: false, status: 'running', ...(await childrenExtra(false)) });
         };
 
         if (!terminal) return keepRunning(events, lastSeq);
@@ -1542,16 +2212,41 @@ const pollRun = async (raw: unknown) => {
             const reply = assembleReply(all);
             if (reply.length === 0) {
                 await finishRun(database, threadId, userId, normalizedRun, lastSeq, null, agentId);
-                return ok({ events, lastSeq, done: true, status: 'failed', error: 'ai_empty_response' });
+                await settleChildDelegation(database, thread, userId, 'failed', null);
+                return ok({ events, lastSeq, done: true, status: 'failed', error: 'ai_empty_response', ...(await childrenExtra(true)) });
             }
-            const finished = await finishRun(database, threadId, userId, normalizedRun, lastSeq, reply, agentId);
+            // Root threads: ```delegate``` hand-offs become real child threads with their own runs; the blocks leave the visible reply.
+            let persisted = reply;
+            let handoffs: Handoff[] = [];
+            if (!thread.parent_thread_id) {
+                const roster = await loadCharacters(database);
+                const parsedHandoffs = parseHandoffs(reply, roster, agentId);
+                handoffs = parsedHandoffs.handoffs;
+                if (handoffs.length > 0) {
+                    persisted = parsedHandoffs.cleaned || `Delegated to ${handoffs.map(item => item.target.name).join(', ')}.`;
+                }
+            }
+            const finished = await finishRun(database, threadId, userId, normalizedRun, lastSeq, persisted, agentId);
+            if (finished.released) {
+                if (handoffs.length > 0) {
+                    const defaultModel = backend.model ?? DEFAULT_MODEL;
+                    await Promise.all(handoffs.map((handoff, index) => startHandoff({
+                        database, sidecar: backend.sidecar!, userId, parentThreadId: threadId, parentAgentId: agentId,
+                        delegationId: `handoff:${normalizedRun}:${index}`, handoff, defaultModel, signal: ctx.signal,
+                    }).catch(error => {
+                        if (isTxBlocked(error)) throw error;
+                    })));
+                }
+                await settleChildDelegation(database, thread, userId, 'completed', persisted);
+            }
             const latest = await findThread(database, threadId, userId);
-            return ok({ events, lastSeq, done: true, status: 'completed', assistantMessage: finished.assistantMessage, thread: latest });
+            return ok({ events, lastSeq, done: true, status: 'completed', assistantMessage: finished.assistantMessage, thread: latest, ...(await childrenExtra(true)) });
         }
 
         await finishRun(database, threadId, userId, normalizedRun, lastSeq, null, agentId);
         const status = terminal.type === 'run.cancelled' ? 'cancelled' : 'failed';
-        return ok({ events, lastSeq, done: true, status, ...(status === 'failed' ? { error: terminal.data.code ?? 'ai_run_failed' } : {}) });
+        await settleChildDelegation(database, thread, userId, status, null);
+        return ok({ events, lastSeq, done: true, status, ...(status === 'failed' ? { error: terminal.data.code ?? 'ai_run_failed' } : {}), ...(await childrenExtra(true)) });
     } catch (error) {
         if (isTxBlocked(error)) throw error;
         return fail(503, 'unavailable');
@@ -1611,8 +2306,19 @@ const cancelRun = async (raw: unknown) => {
               WHERE id = $1 AND user_id = $2 AND active_run_id = $3`,
             [threadId, userId, normalizedRun],
         );
+        if (confirmed) await settleChildDelegation(database, thread, userId, 'cancelled', null);
+        // Direct children that are not driven by a run of their own would stay "Running" forever: close them with the parent.
+        await database.query(
+            `UPDATE ai_threads
+                SET delegation_status = 'cancelled',
+                    delegation_summary = COALESCE(delegation_summary, 'Cancelled with parent run'),
+                    updated_at = NOW()
+              WHERE parent_thread_id = $1 AND user_id = $2
+                AND delegation_status IN ('queued', 'running') AND active_run_id IS NULL`,
+            [threadId, userId],
+        );
         const latest = await findThread(database, threadId, userId);
-        return ok({ cancelled: confirmed, thread: latest });
+        return ok({ cancelled: confirmed, thread: latest, children: await listChildren(database, threadId, userId) });
     } catch (error) {
         if (isTxBlocked(error)) throw error;
         return fail(503, 'unavailable');
@@ -2474,6 +3180,7 @@ export const routes = [
     { id: 'post-message', handler: postMessage },
     { id: 'poll-run', handler: pollRun },
     { id: 'cancel-run', handler: cancelRun },
+    { id: 'delegate-thread', handler: delegateThread },
     { id: 'import-legacy', handler: importLegacy },
     { id: 'get-config', handler: getConfig },
     { id: 'put-config', handler: putConfig },

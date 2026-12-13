@@ -1,4 +1,4 @@
-# Sidecar plugin — "Sidecar AI" (`plugin.ai`) v2.0.0
+# Sidecar plugin — "Sidecar AI" (`plugin.ai`) v2.1.0
 
 A standalone **SDK 1.2 runtime plugin** (`"sidecarCompat": "^1.2.0"`): no app rebuild, no restart, no registry entry.
 Install the folder and Sidecar bundles both halves itself.
@@ -24,11 +24,13 @@ like — each with its own name, prompt, colours and animated sprite strips — 
 
 | File | Purpose |
 | --- | --- |
-| `sidecar.plugin.json` | Manifest: id, version `2.0.0`, `sidecarCompat`, `permissions`, `storage`, `pages`, `apiRoutes`, and `extensions` (`nav`, `dashboardWidgets`, `overlays`). Declares the `ai-threads-context` provider (implemented in `server.ts`). |
+| `sidecar.plugin.json` | Manifest: id, version `2.1.0`, `sidecarCompat`, `permissions`, `storage`, `pages`, `apiRoutes`, and `extensions` (`nav`, `dashboardWidgets`, `overlays`). Declares the `ai-threads-context` provider (implemented in `server.ts`). |
 | `index.tsx` | CLIENT half → `dist/client.mjs`: `AgentAvatar`, `AiOverlay`, `AiWorkspace`, `AiDashboardWidget`, the character manager. Imports **only `react`** (inline SVG icons; no images are imported or bundled; layout is inline styles because Tailwind does not scan plugin repos). |
 | `server.ts` | SERVER half → `dist/server.mjs`: the route handlers + the AI context provider. Imports **only `zod`**; SHA-256 / HMAC-SHA256 use global Web Crypto, HTTP uses global `fetch`. |
 | `migrations/0001_init.sql` | Threads and messages (unqualified names, applied inside the plugin's private schema). |
 | `migrations/0002_agents_and_runs.sql` | Additive and idempotent: `ai_threads.agent_id` (default `assistant`), `.active_run_id`, `.last_event_seq`, `ai_messages.agent_id`, and the `ai_agents`, `ai_agent_assets` and `ai_agent_asset_chunks` tables. |
+| `migrations/0003_agent_model.sql` | Optional per-character model (`ai_agents.model`). |
+| `migrations/0004_thread_delegations.sql` | v2.1.0, additive and idempotent: `ai_threads.parent_thread_id` (→ `ai_threads`, `ON DELETE SET NULL`), `.delegation_id`, `.delegated_by_agent_id`, `.delegation_status`, `.delegation_progress`, `.delegation_summary`, an index on `(parent_thread_id, created_at)` and a unique index on `(user_id, delegation_id)` that makes delegation materialisation idempotent. |
 | `dist/assets/nav-icon.svg` | The sidebar icon — the only static asset. |
 
 ## Install
@@ -147,6 +149,36 @@ injected.
   and are never stored.
 - The first message names an unnamed thread. **Delete** removes a thread (inline confirmation); messages cascade.
 
+## Inter-character delegation (v2.1.0)
+
+A character can hand work to another character, and every delegated task becomes a **real, visible child thread**
+(`ai_threads.parent_thread_id`) owned by the same user.
+
+- **Sidecar AI backend**: `POST /v1/runs` now carries `team` (`protocol.ts` `team[]`: `id`, `displayName`, `enabled: true`,
+  `instructions` = the character's prompt, `model` = its own model) whenever **at least two** of the built-in identities
+  (`dispatcher`, `patch`, `ledger`, `mote`, `spark`, `scribe`) are enabled in `ai_agents`. The run's
+  `delegation.started` / `delegation.progress` / `delegation.completed` SSE events are projected through a strict allowlist
+  (`delegationId`, `agentId`, `delegatedBy`, `depth`, `title`, `progress`, `summary`, `status`, `model`) and, during
+  `GET threads/:id/runs/:runId/poll`, materialised into child threads idempotently on `(user_id, delegation_id)`:
+  `started` creates the thread plus its first message, `progress` updates progress / summary, `completed` stores the
+  status, summary and one specialist reply (run-bound `delegation:<id>`, never duplicated on replay). Each projected event
+  carries the `childThreadId`; the poll also returns `children` whenever a delegation was touched or the run ended.
+- **OpenRouter direct**: with two or more enabled characters the request offers a `delegate_to_character({ character_id,
+  title, task })` tool. A call (max 2 per turn, depth 1, one shared 11 s deadline) creates the child thread, answers it with
+  the target character's own system prompt and model, saves the transcript, and feeds the result back as the `tool` message
+  so the parent writes its final answer. The response includes `children`.
+- **Manual**: `POST threads/:id/delegate` `{ agentId, title?, task }` → `201 { thread }` creates a linked child thread for an
+  enabled character.
+- **Visible in the UI**: child threads are nested under their parent in the thread rail (tree connector, animated mini
+  avatar, `Running 45%` / `Done` / `Failed` badge; an orphaned child shows a `Delegated` badge); the parent conversation
+  shows **Delegated threads** cards (`Parent → Specialist`, model badge, progress bar, summary, **Open thread →**); a child
+  thread shows a **Delegated by … from "…"** banner with **← Back to parent**; the floating overlay shows
+  `Delegated to <Specialist>: <title> (<n>%)` with a link to `/p/plugin.ai?thread=<id>` (the workspace opens `?thread=<id>`).
+- `GET threads/:id` additionally returns `children` (this thread's delegated child threads, oldest first) and `parent`
+  (`{ id, title, agent_id }` or `null`). Every thread object carries `parent_thread_id`, `delegation_id`,
+  `delegated_by_agent_id`, `delegation_status`, `delegation_progress`, `delegation_summary`. Cross-user access still answers
+  `404`.
+
 ## Permissions and privacy
 
 | Permission | Used for |
@@ -177,16 +209,17 @@ injected.
 | `PUT agents/:id/assets/:slot` | `manage_settings` | `{ mimeType, data }` or chunked `{ uploadId, mimeType, chunkIndex, totalChunks, data }` (each chunk ≤ 150,000 base64 characters; the client sends 96 KB). Answers `202 { complete: false }` until every chunk `0..totalChunks-1` is present, then validates, stores and answers `200 { complete: true, assetsUpdatedAt }` |
 | `DELETE agents/:id/assets/:slot` | `manage_settings` | removes one image slot |
 | `GET threads` · `POST threads` | `read` · `write_personal` | `POST` accepts `{ title?, model?, agentId? }` |
-| `GET threads/:id` · `DELETE threads/:id` | `read` · `write_personal` | thread + transcript |
-| `POST threads/:id/messages` | `write_personal` | `{ content, agentId?, includeContext?, pageContext?: { surface, recordId } }` → `{ mode: 'async_run', userMessage, runId, thread }` (backend) or `{ mode: 'sync', userMessage, assistantMessage, thread }` (OpenRouter); `409 run_in_progress` while a run is active |
-| `GET threads/:id/runs/:runId/poll?after=N` | `read` | `{ events, lastSeq, done, status, assistantMessage? }` |
+| `GET threads/:id` · `DELETE threads/:id` | `read` · `write_personal` | `{ item, messages, children, parent }` |
+| `POST threads/:id/messages` | `write_personal` | `{ content, agentId?, includeContext?, pageContext?: { surface, recordId } }` → `{ mode: 'async_run', userMessage, runId, thread }` (backend) or `{ mode: 'sync', userMessage, assistantMessage, thread, children }` (OpenRouter); `409 run_in_progress` while a run is active |
+| `GET threads/:id/runs/:runId/poll?after=N` | `read` | `{ events, lastSeq, done, status, assistantMessage?, children? }` |
+| `POST threads/:id/delegate` | `write_personal` | `{ agentId, title?, task }` → `201 { thread }`: a child thread linked to `:id` for an enabled character (`404 agent_not_found` otherwise) |
 | `POST threads/:id/runs/:runId/cancel` | `write_personal` | `{ cancelled, thread }` |
 | `POST import-legacy` | `write_personal` | one-time, idempotent copy of the old built-in AI conversations (`ON CONFLICT DO NOTHING`) |
 | `GET config` · `PUT config` | `manage_settings` | secret-free snapshot; `PUT` takes `sidecarAiBaseUrl`, `sidecarAiKeyId`, `sidecarAiSecret`, `openrouterApiKey` (or `apiKey`), `model`, `clearSidecarAi`, `clearApiKey`; `''` / `null` clears a value |
 
 ## Data model (plugin's own schema)
 
-- `ai_threads(id, user_id, title, model, status, created_at, updated_at, agent_id DEFAULT 'assistant', active_run_id, last_event_seq, active_run_idempotency_key)`
+- `ai_threads(id, user_id, title, model, status, created_at, updated_at, agent_id DEFAULT 'assistant', active_run_id, last_event_seq, active_run_idempotency_key, parent_thread_id → ai_threads ON DELETE SET NULL, delegation_id, delegated_by_agent_id, delegation_status, delegation_progress, delegation_summary)`
 - `ai_messages(id, thread_id → ai_threads ON DELETE CASCADE, role, content, created_at, agent_id, run_id)`
 - `ai_agents(id, display_name, role, tagline, description, accent_color, greeting, system_prompt, suggested_prompts JSONB, sprite_config JSONB, enabled, sort_order, model, created_at, updated_at)`
 - `ai_agent_assets(agent_id → ai_agents ON DELETE CASCADE, slot, mime_type, data_base64, updated_at)` — one image per slot

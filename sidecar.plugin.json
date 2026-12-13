@@ -2,7 +2,7 @@
   "id": "plugin.ai",
   "name": "Sidecar AI",
   "description": "Sidecar AI: a clean generic assistant plus unlimited custom animated characters (portable import/export), a global floating overlay, a full workspace and live sidecar-ai backend runs with OpenRouter fallback.",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "sidecarCompat": "^1.2.0",
   "defaultState": "disabled",
   "permissions": [
@@ -89,6 +89,12 @@
       "id": "cancel-run",
       "method": "POST",
       "path": "threads/:id/runs/:runId/cancel",
+      "requiresPermission": "write_personal"
+    },
+    {
+      "id": "delegate-thread",
+      "method": "POST",
+      "path": "threads/:id/delegate",
       "requiresPermission": "write_personal"
     },
     {
