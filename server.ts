@@ -807,7 +807,17 @@ const gatherContext = async (host: PluginHost | undefined, request: ContextReque
         request.flags.contacts ? safeCall(() => bridge('contacts').list?.({ limit: contactLimit })) : null,
     ]);
     for (const row of asRows(tickets)) add(ticketItem(row));
-    for (const row of asRows(kb)) add(kbItem(row));
+    const kbRows = asRows(kb).slice(0, kbLimit);
+    const fullKbRows = kbRows.length > 0 && typeof bridge('kb').get === 'function'
+        ? await Promise.all(kbRows.map(async row => {
+            if (isRecord(row) && typeof row.content === 'string' && row.content.trim().length > 0) return row;
+            const id = isRecord(row) && typeof row.id === 'string' && safeId(row.id) ? row.id : null;
+            if (!id) return row;
+            const full = await safeCall(() => bridge('kb').get?.(id));
+            return isRecord(full) ? full : row;
+        }))
+        : kbRows;
+    for (const row of fullKbRows) add(kbItem(row));
     for (const row of asRows(contacts)) add(contactItem(row));
     return items.slice(0, MAX_CONTEXT_ITEMS);
 };
@@ -2201,7 +2211,7 @@ const maybeStartParentSynthesis = async (input: {
     sidecar: SidecarAiConfig;
     userId: string;
     childThread: Record<string, unknown>;
-    defaultModel: string;
+    defaultModel: string | null;
     signal?: AbortSignal;
 }): Promise<void> => {
     const parentId = safeId(input.childThread.parent_thread_id);
@@ -2231,7 +2241,7 @@ const maybeStartParentSynthesis = async (input: {
     );
     if (alreadySynthesized.length > 0) return;
 
-    const pendingToken = makePendingToken();
+    const pendingToken = `${PENDING_PREFIX}${Date.now()}:${crypto.randomUUID()}`;
     const reserved = await input.database.query(
         `UPDATE ai_threads
             SET active_run_id = $3, active_run_idempotency_key = $4, last_event_seq = 0, updated_at = NOW()
@@ -2449,7 +2459,7 @@ const pollRun = async (raw: unknown) => {
                 if (thread.parent_thread_id && backend.sidecar) {
                     await maybeStartParentSynthesis({
                         database, sidecar: backend.sidecar, userId, childThread: thread,
-                        defaultModel: backend.model ?? DEFAULT_MODEL, signal: ctx.signal,
+                        defaultModel: backend.model, signal: ctx.signal,
                     }).catch(error => {
                         if (isTxBlocked(error)) throw error;
                     });
@@ -2465,7 +2475,7 @@ const pollRun = async (raw: unknown) => {
         if (thread.parent_thread_id && backend.sidecar) {
             await maybeStartParentSynthesis({
                 database, sidecar: backend.sidecar, userId, childThread: thread,
-                defaultModel: backend.model ?? DEFAULT_MODEL, signal: ctx.signal,
+                defaultModel: backend.model, signal: ctx.signal,
             }).catch(error => {
                 if (isTxBlocked(error)) throw error;
             });
