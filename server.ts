@@ -781,8 +781,8 @@ const safeCall = async (work: () => Promise<unknown> | undefined): Promise<unkno
 const asRows = (value: unknown): unknown[] => (Array.isArray(value) ? value : isRecord(value) && Array.isArray(value.items) ? value.items : []);
 
 /** Up to `MAX_CONTEXT_ITEMS` read-only items. Every bridge call is optional and failure-tolerant. */
-const gatherContext = async (host: PluginHost | undefined, request: ContextRequest): Promise<ContextItem[]> => {
-    if (!host) return [];
+const gatherContext = async (host: PluginHost | undefined, request: ContextRequest): Promise<{ items: ContextItem[]; countsNote: string }> => {
+    if (!host) return { items: [], countsNote: '' };
     const items: ContextItem[] = [];
     const add = (item: ContextItem | null) => {
         if (item && items.length < MAX_CONTEXT_ITEMS && !items.some(existing => existing.label === item.label)) items.push(item);
@@ -801,13 +801,20 @@ const gatherContext = async (host: PluginHost | undefined, request: ContextReque
     const ticketLimit = activeCount === 1 ? MAX_CONTEXT_ITEMS : 6;
     const kbLimit = activeCount === 1 ? MAX_CONTEXT_ITEMS : 4;
     const contactLimit = activeCount === 1 ? MAX_CONTEXT_ITEMS : 4;
-    const [tickets, kb, contacts] = await Promise.all([
-        request.flags.tickets ? safeCall(() => bridge('tickets').list?.({ limit: ticketLimit })) : null,
-        request.flags.kb ? safeCall(() => bridge('kb').list?.({ limit: kbLimit })) : null,
-        request.flags.contacts ? safeCall(() => bridge('contacts').list?.({ limit: contactLimit })) : null,
+    // Fetch up to 50 rows so we can report accurate total counts alongside the capped context slice.
+    const [ticketsRaw, kbRaw, contactsRaw] = await Promise.all([
+        request.flags.tickets ? safeCall(() => bridge('tickets').list?.({ limit: 50 })) : null,
+        request.flags.kb ? safeCall(() => bridge('kb').list?.({ limit: 50 })) : null,
+        request.flags.contacts ? safeCall(() => bridge('contacts').list?.({ limit: 50 })) : null,
     ]);
-    for (const row of asRows(tickets)) add(ticketItem(row));
-    const kbRows = asRows(kb).slice(0, kbLimit);
+    const allTicketRows = asRows(ticketsRaw);
+    const allKbRows = asRows(kbRaw);
+    const allContactRows = asRows(contactsRaw);
+
+    const shownTickets = allTicketRows.slice(0, ticketLimit);
+    for (const row of shownTickets) add(ticketItem(row));
+
+    const kbRows = allKbRows.slice(0, kbLimit);
     const fullKbRows = kbRows.length > 0 && typeof bridge('kb').get === 'function'
         ? await Promise.all(kbRows.map(async row => {
             if (isRecord(row) && typeof row.content === 'string' && row.content.trim().length > 0) return row;
@@ -818,18 +825,32 @@ const gatherContext = async (host: PluginHost | undefined, request: ContextReque
         }))
         : kbRows;
     for (const row of fullKbRows) add(kbItem(row));
-    for (const row of asRows(contacts)) add(contactItem(row));
-    return items.slice(0, MAX_CONTEXT_ITEMS);
+
+    const shownContacts = allContactRows.slice(0, contactLimit);
+    for (const row of shownContacts) add(contactItem(row));
+
+    const countParts: string[] = [];
+    if (request.flags.tickets && ticketsRaw !== null) {
+        countParts.push(`Tickets: showing ${shownTickets.length} of ${allTicketRows.length}${allTicketRows.length >= 50 ? '+' : ''} total`);
+    }
+    if (request.flags.kb && kbRaw !== null) {
+        countParts.push(`KB articles: showing ${fullKbRows.length} of ${allKbRows.length}${allKbRows.length >= 50 ? '+' : ''} total published`);
+    }
+    if (request.flags.contacts && contactsRaw !== null) {
+        countParts.push(`Contacts: showing ${shownContacts.length} of ${allContactRows.length}${allContactRows.length >= 50 ? '+' : ''} total`);
+    }
+    return { items: items.slice(0, MAX_CONTEXT_ITEMS), countsNote: countParts.join('; ') };
 };
 
-const TICKET_HINT = /\b(tickets?|issues?|incidents?|queue|triage|sla|helpdesk|assigned|backlog|open|closed|resolved|activity|updates?|status|recent|report|summary)\b/i;
+const TICKET_HINT = /\b(tickets?|issues?|incidents?|queue|triage|sla|helpdesk|backlog|service\s*desk)\b/i;
+const TICKET_SOFT_HINT = /\b(assigned|open|closed|resolved|activity|updates?|status|recent)\b/i;
 const KB_HINT = /\b(kb|knowledge\s*base|articles?|runbooks?|docs?|documentation|procedures?|guides?|how\s+to|sop|wiki)\b/i;
 const CONTACT_HINT = /\b(contacts?|clients?|customers?|companies|company|orgs?|organizations?|groups?|directory|phone|email)\b/i;
 
 const inferContextFlags = (textInput: string, defaultAll = false): ContextRequest['flags'] => {
-    const tickets = TICKET_HINT.test(textInput);
     const kb = KB_HINT.test(textInput);
     const contacts = CONTACT_HINT.test(textInput);
+    const tickets = TICKET_HINT.test(textInput) || (!kb && !contacts && TICKET_SOFT_HINT.test(textInput));
     if (!tickets && !kb && !contacts && defaultAll) return { tickets: true, kb: true, contacts: true };
     return { tickets, kb, contacts };
 };
@@ -854,9 +875,9 @@ const contextFromBody = (body: z.infer<typeof messageSchema>): ContextRequest =>
     };
 };
 
-const contextInstructionNote = (items: readonly ContextItem[]): string =>
-    items.length > 0
-        ? '\nLive read-only Sidecar workspace records (tickets, KB articles, contacts) have been pre-loaded in this request\'s context. Use them directly to answer and cite exact ticket numbers, statuses, and timestamps rather than claiming records are inaccessible.'
+const contextInstructionNote = (items: readonly ContextItem[], countsNote = ''): string =>
+    items.length > 0 || countsNote
+        ? `\nLive read-only Sidecar workspace records have been pre-loaded in this request's context${countsNote ? ` (${countsNote})` : ''}. Use them directly to answer and cite exact titles, ticket numbers, counts, statuses, and timestamps rather than claiming records are inaccessible.`
         : '';
 
 const contextAsSystemMessage = (items: readonly ContextItem[]): string | null =>
@@ -1587,13 +1608,13 @@ const startHandoff = async (input: {
           WHERE id = $1 AND user_id = $2`,
         [childId, userId],
     );
-    const childContextItems = await gatherContext(input.host, { flags: inferContextFlags(`${handoff.title} ${handoff.task}`, true), page: null });
+    const { items: childContextItems, countsNote: childCountsNote } = await gatherContext(input.host, { flags: inferContextFlags(`${handoff.title} ${handoff.task}`, true), page: null });
     const idempotencyKey = crypto.randomUUID();
     const payload = {
         agent: {
             id: handoff.target.id,
             displayName: handoff.target.name,
-            instructions: `${handoff.target.systemPrompt}${contextInstructionNote(childContextItems)}`,
+            instructions: `${handoff.target.systemPrompt}${contextInstructionNote(childContextItems, childCountsNote)}`,
         },
         messages: [{ role: 'user', content: handoff.task.slice(0, MAX_PROMPT) }],
         context: childContextItems.map(item => ({ kind: item.kind, label: item.label.slice(0, 300), detail: item.detail ? item.detail.slice(0, 500) : null })),
@@ -1693,10 +1714,10 @@ const runCharacterDelegations = async (input: {
     // The specialists work in parallel inside the shared deadline.
     const answers = await Promise.all(prepared.map(async item => {
         if (input.budgetLeft() < MIN_CALL_BUDGET_MS) return { ok: false as const, error: 'ai_budget_exhausted' };
-        const childContextItems = await gatherContext(input.host, { flags: inferContextFlags(item.task, true), page: null });
+        const { items: childContextItems, countsNote: childCountsNote } = await gatherContext(input.host, { flags: inferContextFlags(item.task, true), page: null });
         const childContextMsg = contextAsSystemMessage(childContextItems);
         const childMessages: OpenRouterMessage[] = [
-            { role: 'system', content: `${item.target.systemPrompt}${contextInstructionNote(childContextItems)}\n\nYou were delegated this task by ${input.parent.name}. Reply with the finished result only.` },
+            { role: 'system', content: `${item.target.systemPrompt}${contextInstructionNote(childContextItems, childCountsNote)}\n\nYou were delegated this task by ${input.parent.name}. Reply with the finished result only.` },
             ...(childContextMsg ? [{ role: 'system' as const, content: childContextMsg }] : []),
             { role: 'user', content: item.task },
         ];
@@ -1842,7 +1863,7 @@ const postMessage = async (raw: unknown) => {
             return { status: 503, body: { error: 'ai_not_configured', message: NOT_CONFIGURED_MESSAGE, userMessage } };
         }
 
-        const contextItems = await gatherContext(ctx.host, contextFromBody(parsed.data));
+        const { items: contextItems, countsNote } = await gatherContext(ctx.host, contextFromBody(parsed.data));
 
         /* ---- sidecar-ai backend: an asynchronous durable run ---- */
         if (backend.mode === 'sidecar_ai' && backend.sidecar && reservationToken) {
@@ -1853,7 +1874,7 @@ const postMessage = async (raw: unknown) => {
             const isRoot = !thread.parent_thread_id;
             const roster = isRoot ? await loadCharacters(database) : [];
             const others = roster.filter(item => item.id !== agentId);
-            const instructions = `${roster.length >= 2 && others.length >= 1 ? `${agent.systemPrompt}\n${handoffInstructions(others)}` : agent.systemPrompt}${contextInstructionNote(contextItems)}`;
+            const instructions = `${roster.length >= 2 && others.length >= 1 ? `${agent.systemPrompt}\n${handoffInstructions(others)}` : agent.systemPrompt}${contextInstructionNote(contextItems, countsNote)}`;
             const payload = {
                 agent: { id: agentId, displayName: agent.name, instructions },
                 messages: capHistory(history),

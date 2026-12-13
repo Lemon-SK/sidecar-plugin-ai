@@ -325,6 +325,7 @@ type DelegationItem = {
     status: DelegationStatus;
     progress: number;
     summary: string;
+    createdAt?: string;
 };
 
 type ParentInfo = { id: string; title: string; agent_id: AgentId };
@@ -448,6 +449,7 @@ const delegationFromThread = (child: Thread): DelegationItem => ({
     status: child.delegation_status ?? 'queued',
     progress: child.delegation_status === 'completed' ? 100 : child.delegation_progress,
     summary: child.delegation_summary ?? '',
+    createdAt: child.created_at,
 });
 
 /** Persisted children first (oldest first), live events overlay them by `childThreadId`; live-only entries trail. */
@@ -460,7 +462,9 @@ const mergeDelegations = (children: readonly Thread[], live: Readonly<Record<str
     // A persisted terminal state is never reopened by a stale live (non-terminal) overlay.
     const out = children.map(child => {
         const overlay = liveByChild.get(child.id);
-        return overlay && !(isTerminalDelegation(child.delegation_status) && !isTerminalDelegation(overlay.status)) ? overlay : delegationFromThread(child);
+        return overlay && !(isTerminalDelegation(child.delegation_status) && !isTerminalDelegation(overlay.status))
+            ? { ...overlay, createdAt: overlay.createdAt ?? child.created_at }
+            : delegationFromThread(child);
     });
     const known = new Set(children.map(child => child.id));
     for (const item of Object.values(live)) if (!item.childThreadId || !known.has(item.childThreadId)) liveOnly.push(item);
@@ -1208,28 +1212,59 @@ const Transcript = ({ agent, lookup, messages, stream, activity, phase, compact 
     }, [messages.length, stream, phase, activity, delegations.length]);
     const busy = phase === 'running' || phase === 'sending';
     const runningLink = onOpenThread ? undefined : delegations.find(item => item.status === 'running' && item.childThreadId)?.childThreadId ?? undefined;
+    // Anchor each delegation card inline right after the message that preceded its creation, so cards stay where they happened.
+    const beforeMessages: DelegationItem[] = [];
+    const afterMessage = new Map<number, DelegationItem[]>();
+    const trailingDelegations: DelegationItem[] = [];
+    const messageTimes = messages.map(m => Date.parse(m.created_at));
+    for (const item of delegations) {
+        const dTime = item.createdAt ? Date.parse(item.createdAt) : Number.NaN;
+        if (!Number.isFinite(dTime) || messages.length === 0) {
+            trailingDelegations.push(item);
+            continue;
+        }
+        let anchor = -1;
+        for (let i = 0; i < messageTimes.length; i += 1) {
+            const mTime = messageTimes[i]!;
+            if (Number.isFinite(mTime) && mTime <= dTime) anchor = i;
+        }
+        if (anchor < 0) beforeMessages.push(item);
+        else {
+            const bucket = afterMessage.get(anchor);
+            if (bucket) bucket.push(item);
+            else afterMessage.set(anchor, [item]);
+        }
+    }
     return (
         <div style={{ display: 'flex', flexDirection: 'column', gap: compact ? 10 : 14 }}>
-            {messages.map(message => {
+            <DelegationCards items={beforeMessages} lookup={lookup} onOpen={onOpenThread} compact={compact} />
+            {messages.map((message, index) => {
+                const anchored = afterMessage.get(index) ?? [];
                 if (message.role === 'user') {
                     return (
-                        <div key={message.id} style={{ alignSelf: 'flex-end', maxWidth: '86%', background: T.raised, borderRadius: '14px 14px 4px 14px', padding: '8px 12px', opacity: message.local ? 0.7 : 1 }}>
-                            <div style={{ fontSize: 14, lineHeight: 1.5, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', color: T.text }}>{message.content}</div>
-                        </div>
+                        <Fragment key={message.id}>
+                            <div style={{ alignSelf: 'flex-end', maxWidth: '86%', background: T.raised, borderRadius: '14px 14px 4px 14px', padding: '8px 12px', opacity: message.local ? 0.7 : 1 }}>
+                                <div style={{ fontSize: 14, lineHeight: 1.5, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', color: T.text }}>{message.content}</div>
+                            </div>
+                            <DelegationCards items={anchored} lookup={lookup} onOpen={onOpenThread} compact={compact} />
+                        </Fragment>
                     );
                 }
                 const speaker = message.agent_id ? lookup(message.agent_id) : agent;
                 return (
-                    <div key={message.id} style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
-                        <AgentFace agent={speaker} size={compact ? 26 : 30} />
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                            <div style={{ fontSize: 11, color: speaker.accentColor, fontWeight: 600, marginBottom: 2 }}>{speaker.displayName}</div>
-                            <Markdown text={message.content} />
+                    <Fragment key={message.id}>
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+                            <AgentFace agent={speaker} size={compact ? 26 : 30} />
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                                <div style={{ fontSize: 11, color: speaker.accentColor, fontWeight: 600, marginBottom: 2 }}>{speaker.displayName}</div>
+                                <Markdown text={message.content} />
+                            </div>
                         </div>
-                    </div>
+                        <DelegationCards items={anchored} lookup={lookup} onOpen={onOpenThread} compact={compact} />
+                    </Fragment>
                 );
             })}
-            <DelegationCards items={delegations} lookup={lookup} onOpen={onOpenThread} compact={compact} />
+            <DelegationCards items={trailingDelegations} lookup={lookup} onOpen={onOpenThread} compact={compact} />
             {busy ? (
                 <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
                     <AgentFace agent={agent} size={compact ? 26 : 30} />
