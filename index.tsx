@@ -1021,7 +1021,11 @@ const GLOBAL_CSS = `
 .sai-breathe{animation:sai-breathe 2.8s ease-in-out infinite}
 .sai-halo{animation:sai-halo 2s ease-in-out infinite}
 .sai-ring{animation:sai-ring 1.1s ease-out both}
-.sai-drawer{animation:sai-drawer .24s ease-out}
+.sai-drawer{animation:sai-drawer .24s ease-out;bottom:104px;max-height:min(38rem,calc(100dvh - 7.5rem))}
+@media (max-height: 500px){
+.sai-drawer{bottom:8px;max-height:calc(100dvh - 16px)}
+.sai-drawer + button{display:none!important}
+}
 .sai-progress{transition:width .4s ease}
 .sai-shimmer{background-image:linear-gradient(105deg,transparent 35%,#ffffff88 50%,transparent 65%);background-size:200% 100%;animation:sai-shimmer 1.65s linear infinite}
 .sai-touch{transition:transform .18s ease,filter .18s ease,background-color .18s ease}
@@ -1138,13 +1142,14 @@ const parseBlocks = (source: string): Block[] => {
     return blocks;
 };
 
-const INLINE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^)\s]+\))/g;
+const INLINE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*(?!\s)[^*\n]+(?<!\s)\*|\[[^\]\n]+\]\(https?:\/\/[^)\s]+\))/g;
 const renderInline = (text: string): ReactNode[] =>
     text.split(INLINE).map((part, index) => {
         if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
             return <code key={index} style={{ background: T.raised, borderRadius: 5, padding: '1px 5px', fontSize: '0.88em', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>{part.slice(1, -1)}</code>;
         }
         if (part.startsWith('**') && part.endsWith('**') && part.length > 4) return <strong key={index}>{part.slice(2, -2)}</strong>;
+        if (index % 2 === 1 && part.startsWith('*')) return <em key={index}>{part.slice(1, -1)}</em>;
         const link = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(part);
         if (link) return <a key={index} href={link[2]} target="_blank" rel="noopener noreferrer" style={{ color: '#7dd3fc' }}>{link[1]}</a>;
         return part;
@@ -1214,6 +1219,12 @@ type DelegationCardsProps = {
     compact?: boolean;
 };
 
+const summaryPreview = (text: string): string =>
+    text.trimStart()
+        .replace(/^#{1,6}\s+/, '')
+        .replace(/(\*\*?|`)([^*`\n]+?)\1/g, '$2')
+        .replace(/^[*`]+\s*/, '');
+
 /** "Delegated Threads": one card per delegated task — parent → specialist, task, model, live progress and an "Open thread →" action. */
 const DelegationCards = ({ items, lookup, onOpen, compact = false }: DelegationCardsProps) => {
     if (items.length === 0) return null;
@@ -1248,7 +1259,7 @@ const DelegationCards = ({ items, lookup, onOpen, compact = false }: DelegationC
                                 <div className={item.status === 'running' ? 'sai-progress sai-shimmer' : 'sai-progress'}
                                     style={{ width: `${item.progress}%`, height: '100%', borderRadius: 999, backgroundColor: item.status === 'running' ? specialist.accentColor : STATUS_TONE[item.status] }} />
                             </div>
-                            {item.summary ? <div style={{ fontSize: 12, color: T.muted, overflowWrap: 'anywhere', display: '-webkit-box', WebkitLineClamp: compact ? 2 : 3, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{item.summary}</div> : null}
+                            {item.summary ? <div style={{ fontSize: 12, color: T.muted, overflowWrap: 'anywhere', display: '-webkit-box', WebkitLineClamp: compact ? 2 : 3, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{summaryPreview(item.summary)}</div> : null}
                             {open ? (
                                 onOpen ? (
                                     <button type="button" className="sai-touch" onClick={() => onOpen(open)} style={action}>Open thread →</button>
@@ -1297,7 +1308,8 @@ type TranscriptProps = {
 const Transcript = ({ agent, lookup, messages, stream, activity, phase, compact = false, delegations = [], onOpenThread }: TranscriptProps) => {
     const endRef = useRef<HTMLDivElement | null>(null);
     useEffect(() => {
-        endRef.current?.scrollIntoView?.({ block: 'end' });
+        const viewport = endRef.current?.closest('.sai-scroll');
+        if (viewport) viewport.scrollTop = viewport.scrollHeight;
     }, [messages.length, stream, phase, activity, delegations.length]);
     const busy = phase === 'running' || phase === 'sending';
     const runningLink = onOpenThread ? undefined : delegations.find(item => item.status === 'running' && item.childThreadId)?.childThreadId ?? undefined;
@@ -1429,7 +1441,7 @@ const Composer = ({ value, onChange, onSend, onCancel, phase, accent, placeholde
                             if (!busy && value.trim().length > 0) onSend();
                         }
                     }}
-                    style={{ ...inputStyle, resize: 'none', flex: 1 }}
+                    style={{ ...inputStyle, resize: 'none', flex: 1, minWidth: 0 }}
                 />
                 {busy ? (
                     <button type="button" className="app-danger-button app-touch-target" onClick={onCancel} aria-label="Stop" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -1576,7 +1588,8 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
                     className="sai-drawer"
                     aria-label="Sidecar AI"
                     style={{
-                        position: 'fixed', right: 16, bottom: 104, zIndex: 70, width: 'min(25rem, calc(100vw - 2rem))', maxHeight: 'min(75vh, calc(100dvh - 118px))',
+                        position: 'fixed', right: 16, zIndex: 70, width: 'min(26rem, calc(100vw - 2rem))',
+                        height: '38rem', minHeight: 0, boxSizing: 'border-box',
                         display: 'flex', flexDirection: 'column', background: T.card, color: T.text, border: `1px solid ${T.borderHi}`,
                         borderRadius: 18, boxShadow: '0 24px 60px rgba(0,0,0,.55)', overflow: 'hidden',
                     }}
@@ -1584,51 +1597,55 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
                     <header style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 12px', borderBottom: `1px solid ${T.border}`, background: `linear-gradient(135deg, ${agent.accentColor}22, transparent)` }}>
                         <AgentAvatar agent={agent} state={avatarState} size={44} />
                         <div style={{ minWidth: 0, flex: 1 }}>
-                            <div style={{ fontWeight: 600, fontSize: 15 }}>{agent.displayName} <ModelBadge model={agent.model} /></div>
+                            <div style={{ fontWeight: 600, fontSize: 15, display: 'flex', alignItems: 'center', gap: 5, overflowWrap: 'anywhere' }}>{agent.displayName} <ModelBadge model={agent.model} /></div>
                             <div style={{ fontSize: 11.5, color: T.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{agent.role}</div>
                         </div>
                         <button type="button" onClick={newChat} aria-label="New chat" title="New chat" style={{ background: 'transparent', border: 0, color: T.muted, cursor: 'pointer', padding: 4 }}><Icon path={ICON.plus} /></button>
                         <button type="button" onClick={toggle} aria-label="Close" title="Close" style={{ background: 'transparent', border: 0, color: T.muted, cursor: 'pointer', padding: 4 }}><Icon path={ICON.close} /></button>
                     </header>
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '9px 14px', borderBottom: `1px solid ${T.border}`, overflowX: 'auto' }} className="sai-scroll" role="tablist" aria-label="Characters">
-                        {roster.length > 1 ? roster.map(item => (
-                            <button
-                                key={item.id}
-                                type="button"
-                                role="tab" className="sai-touch"
-                                aria-selected={item.id === agentId}
-                                title={item.displayName}
-                                onClick={() => choose(item.id)}
-                                style={{
-                                    flexShrink: 0, padding: 2, borderRadius: 12, cursor: 'pointer', background: item.id === agentId ? `${item.accentColor}2e` : 'transparent',
-                                    border: `1.5px solid ${item.id === agentId ? item.accentColor : 'transparent'}`, opacity: item.id === agentId ? 1 : 0.75,
-                                }}
-                            >
-                                <AgentAvatar agent={item} state={item.id === agentId ? avatarState : configured === false ? 'offline' : 'idle'} size={38} />
-                            </button>
-                        )) : null}
-                        <span style={{ marginLeft: 'auto', flexShrink: 0 }}><StatusPill status={status} loading={loading} /></span>
-                    </div>
+                    {roster.length > 1 && (
+                        <div className="sai-scroll" role="tablist" aria-label="Characters" style={{ display: 'flex', flexShrink: 0, minWidth: 0, gap: 6, padding: '7px 12px', overflowX: 'auto' }}>
+                            {roster.map(item => (
+                                <button
+                                    key={item.id}
+                                    type="button"
+                                    role="tab" className="sai-touch"
+                                    aria-selected={item.id === agentId}
+                                    title={item.displayName}
+                                    onClick={() => choose(item.id)}
+                                    style={{
+                                        display: 'flex', flexShrink: 0, padding: 1, borderRadius: 12, cursor: 'pointer', background: item.id === agentId ? `${item.accentColor}2e` : 'transparent',
+                                        border: `1.5px solid ${item.id === agentId ? item.accentColor : 'transparent'}`, opacity: item.id === agentId ? 1 : 0.75,
+                                    }}
+                                >
+                                    <AgentAvatar agent={item} state={item.id === agentId ? avatarState : configured === false ? 'offline' : 'idle'} size={34} />
+                                </button>
+                            ))}
+                        </div>
+                    )}
 
-                    {pageContext ? (
-                        <div style={{ padding: '10px 14px 0' }}>
+                    <div style={{ display: 'flex', flexShrink: 0, alignItems: 'center', gap: 6, padding: '5px 12px', borderBottom: `1px solid ${T.border}` }}>
+                        <StatusPill status={status} loading={loading} />
+                        {pageContext ? (
                             <button
                                 type="button"
                                 className="sai-touch" aria-pressed={usePage}
                                 onClick={() => setUsePage(value => !value)}
-                                title="Share what you are looking at with this conversation"
+                                title={`Share what you are looking at with this conversation (${pageContext.label})`}
                                 style={{
-                                    display: 'inline-flex', alignItems: 'center', gap: 5, padding: '3px 10px', borderRadius: 999, fontSize: 12, cursor: 'pointer',
+                                    display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0, marginLeft: 'auto', padding: '3px 8px', borderRadius: 999, fontSize: 12, cursor: 'pointer',
                                     border: `1px solid ${usePage ? agent.accentColor : T.borderHi}`, background: usePage ? `${agent.accentColor}26` : 'transparent', color: usePage ? T.text : T.muted,
                                 }}
                             >
-                                <Icon path={ICON.paperclip} size={12} /> {pageContext.label}{usePage ? '' : ' (off)'}
+                                <Icon path={ICON.paperclip} size={12} />
+                                <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{pageContext.label}</span>
+                                {usePage ? null : '(off)'}
                             </button>
-                        </div>
-                    ) : null}
+                        ) : null}
+                    </div>
 
-                    <div className="sai-scroll" style={{ flex: 1, minHeight: 70, overflowY: 'auto', padding: 15 }}>
+                    <div className="sai-scroll" style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '8px 15px' }}>
                         {conversation.messages.length === 0 && conversation.phase === 'idle' ? (
                             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                                 <div style={{ fontSize: 14, lineHeight: 1.5, color: T.muted }}>{agent.greeting}</div>
@@ -1692,10 +1709,10 @@ export const AiOverlay = (props: OverlayProps) => {
 type PageProps = { subpath?: string; apiBase?: string };
 
 const useNarrow = (): boolean => {
-    const [narrow, setNarrow] = useState(() => typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 820px)').matches);
+    const [narrow, setNarrow] = useState(() => typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 899px)').matches);
     useEffect(() => {
         if (typeof window.matchMedia !== 'function') return undefined;
-        const query = window.matchMedia('(max-width: 820px)');
+        const query = window.matchMedia('(max-width: 899px)');
         const update = () => setNarrow(query.matches);
         query.addEventListener?.('change', update);
         return () => query.removeEventListener?.('change', update);
@@ -2884,14 +2901,18 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
     const showEmpty = conversation.messages.length === 0 && conversation.phase !== 'loading' && !busy;
 
     return (
-        <div style={{ color: T.text, display: 'grid', gridTemplateColumns: narrow ? 'minmax(0,1fr)' : 'minmax(230px, 290px) minmax(0,1fr)', gap: 16, alignItems: 'stretch' }}>
+        <div style={{ color: T.text, display: 'grid', gridTemplateColumns: narrow ? 'minmax(0,1fr)' : 'minmax(230px, 290px) minmax(0,1fr)', gap: 16,
+            gridTemplateRows: narrow ? 'auto auto' : 'minmax(0, 1fr)', minWidth: 0, minHeight: 0,
+            // Reserve the host's page padding, title, subtitle and header margin.
+            height: narrow ? 'auto' : 'calc(100dvh - 13.25rem)', overflow: 'hidden',
+        }}>
             <GlobalStyle />
 
             {/* Left rail: characters + threads */}
-            <aside className="app-panel" style={{ display: 'flex', flexDirection: 'column', minWidth: 0, maxHeight: narrow ? '26rem' : 'calc(100vh - 9rem)', minHeight: narrow ? undefined : 520, overflow: 'hidden' }}>
-                <div style={{ padding: 12, borderBottom: `1px solid ${T.border}`, display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <aside className="app-panel" style={{ display: 'flex', flexDirection: 'column', minWidth: 0, height: narrow ? '23rem' : 'auto', minHeight: 0, overflow: 'hidden' }}>
+                <div style={{ padding: '8px 10px', borderBottom: `1px solid ${T.border}`, display: 'flex', flexDirection: 'column', gap: 4, minHeight: 0, maxHeight: narrow ? '58%' : 'clamp(42%, 21rem, 60%)' }}>
                     <div style={{ fontSize: 11, fontWeight: 600, letterSpacing: '.06em', textTransform: 'uppercase', color: T.muted }}>Characters</div>
-                    <div style={{ display: 'grid', gridTemplateColumns: narrow ? 'repeat(3, minmax(0,1fr))' : 'minmax(0,1fr)', gap: 6, maxHeight: '30vh', overflowY: 'auto', padding: 3 }}>
+                    <div className="sai-scroll" style={{ display: 'grid', gridTemplateColumns: narrow ? 'repeat(3, minmax(0,1fr))' : 'minmax(0,1fr)', gap: 2, minHeight: 0, overflowY: 'auto', padding: 3 }}>
                         {roster.map(item => (
                             <button
                                 key={item.id}
@@ -2899,11 +2920,11 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                                 aria-pressed={item.id === agentId} className="sai-touch"
                                 onClick={() => chooseAgent(item.id)}
                                 style={{
-                                    display: 'flex', alignItems: 'center', flexDirection: narrow ? 'column' : 'row', gap: 9, padding: 7, overflowWrap: 'anywhere', borderRadius: 12, cursor: 'pointer', textAlign: 'left', color: T.text,
+                                    display: 'flex', alignItems: 'center', flexDirection: narrow ? 'column' : 'row', gap: 8, padding: '6px 8px', minWidth: 0, lineHeight: 1.25, overflowWrap: 'anywhere', borderRadius: 12, cursor: 'pointer', textAlign: 'left', color: T.text,
                                     background: item.id === agentId ? `linear-gradient(110deg, ${item.accentColor}33, ${item.accentColor}09)` : T.panel, border: `1px solid ${item.id === agentId ? item.accentColor : 'transparent'}`,
                                 }}
                             >
-                                <AgentAvatar agent={item} state={configured === false ? 'offline' : item.id === agentId ? avatarState : 'idle'} size={narrow ? 38 : 48} />
+                                <AgentAvatar agent={item} state={configured === false ? 'offline' : item.id === agentId ? avatarState : 'idle'} size={32} />
                                 <span style={{ minWidth: 0, display: 'flex', flexDirection: 'column' }}>
                                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13.5, fontWeight: 600 }}>
                                         <span style={{ width: 8, height: 8, borderRadius: '50%', background: item.accentColor, flexShrink: 0 }} />
@@ -2934,10 +2955,10 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
             </aside>
 
             {/* Main pane */}
-            <main className="app-panel" style={{ display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: narrow ? 460 : 520, height: narrow ? undefined : 'calc(100vh - 9rem)', overflow: 'hidden' }}>
+            <main className="app-panel" style={{ display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0, height: narrow ? 'max(34rem, 85dvh)' : 'auto', overflow: 'hidden' }}>
                 <header style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', padding: '12px 16px', borderBottom: `1px solid ${T.border}`, background: `linear-gradient(135deg, ${agent.accentColor}1f, transparent 60%)` }}>
                     <AgentAvatar agent={agent} state={avatarState} preload size={narrow ? 60 : 80} style={{ borderRadius: 22, background: `${agent.accentColor}12`, boxShadow: `inset 0 0 0 1px ${agent.accentColor}33` }} />
-                    <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ minWidth: 0, flex: '1 1 12rem', overflowWrap: 'anywhere' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                             <h1 style={{ margin: 0, fontSize: 19, fontWeight: 600 }}>{agent.displayName}</h1>
                             <Presence label={presence} accent={agent.accentColor} />
