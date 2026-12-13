@@ -1503,7 +1503,7 @@ const handoffInstructions = (others: readonly Character[]): string => [
     '```delegate',
     '{"character_id":"<id>","title":"<short task title>","task":"<clear task instructions with all needed context>"}',
     '```',
-    'Use at most two such blocks, only when a teammate clearly fits, and still answer the user yourself. Teammates:',
+    'Use at most two such blocks, only when a teammate clearly fits. When you delegate, write only a brief 1-sentence handoff note (do not guess or finalize the answer yet — you will automatically be resumed with your teammate’s completed results to give the final answer). Teammates:',
     ...others.map(item => `- ${item.id}: ${item.name}${item.role ? ` (${item.role})` : ''}`),
 ].join('\n');
 
@@ -2193,6 +2193,145 @@ const settleChildDelegation = (
 };
 
 /**
+ * When the last delegated child thread of a `handoff:<parentRunId>:*` batch settles, automatically wakes the parent
+ * character with the specialists' full results so it synthesizes and posts a final reply in the parent conversation.
+ */
+const maybeStartParentSynthesis = async (input: {
+    database: SqlDatabase;
+    sidecar: SidecarAiConfig;
+    userId: string;
+    childThread: Record<string, unknown>;
+    defaultModel: string;
+    signal?: AbortSignal;
+}): Promise<void> => {
+    const parentId = safeId(input.childThread.parent_thread_id);
+    const delegationId = typeof input.childThread.delegation_id === 'string' ? input.childThread.delegation_id : '';
+    if (!parentId || !delegationId.startsWith('handoff:')) return;
+    const parts = delegationId.split(':');
+    const parentRunId = parts.length >= 3 ? parts[1] : '';
+    if (!parentRunId) return;
+    const batchPrefix = `handoff:${parentRunId}:%`;
+
+    const siblings = await input.database.query(
+        `SELECT id, agent_id, title, delegation_status, delegation_summary
+           FROM ai_threads
+          WHERE user_id = $1 AND parent_thread_id = $2 AND delegation_id LIKE $3
+          ORDER BY created_at ASC, id ASC`,
+        [input.userId, parentId, batchPrefix],
+    );
+    if (siblings.length === 0) return;
+    const closed = new Set(['completed', 'failed', 'cancelled']);
+    if (siblings.some(row => !closed.has(String(row.delegation_status ?? '')))) return;
+
+    const synthIdemKey = `synth:${parentRunId}`.slice(0, 128);
+    // Skip if this parent run was already synthesized (or is already being synthesized).
+    const alreadySynthesized = await input.database.query(
+        `SELECT 1 FROM ai_threads WHERE id = $1 AND user_id = $2 AND active_run_idempotency_key = $3 LIMIT 1`,
+        [parentId, input.userId, synthIdemKey],
+    );
+    if (alreadySynthesized.length > 0) return;
+
+    const pendingToken = makePendingToken();
+    const reserved = await input.database.query(
+        `UPDATE ai_threads
+            SET active_run_id = $3, active_run_idempotency_key = $4, last_event_seq = 0, updated_at = NOW()
+          WHERE id = $1 AND user_id = $2 AND active_run_id IS NULL
+          RETURNING id, agent_id, model`,
+        [parentId, input.userId, pendingToken, synthIdemKey],
+    );
+    const parentRow = reserved[0];
+    if (!parentRow) return;
+
+    const release = () => input.database.query(
+        `UPDATE ai_threads SET active_run_id = NULL, active_run_idempotency_key = NULL, updated_at = NOW()
+          WHERE id = $1 AND user_id = $2 AND active_run_id = $3`,
+        [parentId, input.userId, pendingToken],
+    ).catch(() => undefined);
+
+    try {
+        const parentAgent = await resolveAgent(input.database, parentRow.agent_id);
+        const roster = await loadCharacters(input.database);
+        const nameOf = (id: unknown): string => {
+            const slug = typeof id === 'string' ? id : '';
+            return roster.find(c => c.id === slug)?.name ?? (slug || 'Specialist');
+        };
+        const parentHistoryRows = await input.database.query(
+            `SELECT role, content FROM (
+                 SELECT role, content, created_at, id FROM ai_messages
+                  WHERE thread_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2
+             ) recent ORDER BY created_at ASC, id ASC`,
+            [parentId, MAX_HISTORY],
+        );
+        const history: Array<{ role: 'user' | 'assistant'; content: string }> = parentHistoryRows
+            .filter(row => row.role === 'user' || row.role === 'assistant')
+            .map(row => ({ role: row.role as 'user' | 'assistant', content: text(row.content, MAX_PROMPT) }));
+
+        const reports: string[] = [];
+        for (const sib of siblings) {
+            const sibId = safeId(sib.id);
+            if (!sibId) continue;
+            const sibMsgs = await input.database.query(
+                `SELECT role, content FROM ai_messages WHERE thread_id = $1 ORDER BY created_at ASC, id ASC LIMIT 6`,
+                [sibId],
+            );
+            const taskText = text(sibMsgs.find(m => m.role === 'user')?.content ?? sib.title ?? '', 1200).trim();
+            const replyText = text(
+                [...sibMsgs].reverse().find(m => m.role === 'assistant')?.content ?? sib.delegation_summary ?? '(No response produced)',
+                6000,
+            ).trim();
+            reports.push(`### ${nameOf(sib.agent_id)} (${String(sib.delegation_status ?? 'completed')})\nTask: ${taskText}\nResult:\n${replyText}`);
+        }
+        const synthPrompt = [
+            'Your delegated specialist(s) have finished their work. Synthesize their findings below into a clear, final answer for the user. Do not delegate again.',
+            '',
+            ...reports,
+        ].join('\n');
+        history.push({ role: 'user', content: synthPrompt.slice(0, MAX_PROMPT) });
+
+        const effectiveModel = parentAgent.model ?? input.defaultModel;
+        const payload = {
+            agent: {
+                id: parentAgent.id,
+                displayName: parentAgent.name,
+                instructions: `${parentAgent.systemPrompt}\nSynthesize the specialist findings into a direct, concise final answer for the user. Do not emit any delegate blocks.`,
+            },
+            messages: capHistory(history),
+            context: [],
+            ...(effectiveModel ? { model: effectiveModel } : {}),
+            ref: { threadId: parentId, ownerId: input.userId },
+        };
+        const timer = timeoutController(CREATE_RUN_TIMEOUT_MS, input.signal);
+        let runId: string | null = null;
+        try {
+            const response = await sidecarRequest(input.sidecar, 'POST', '/v1/runs', payload, { 'idempotency-key': synthIdemKey }, timer.signal);
+            if (response.ok) {
+                const body: unknown = await response.json().catch(() => null);
+                const id = isRecord(body) ? body.id : null;
+                if (typeof id === 'string' && RUN_ID.test(id)) runId = id.toLowerCase();
+            } else {
+                await response.body?.cancel().catch(() => undefined);
+            }
+        } catch {
+            runId = null;
+        } finally {
+            timer.clear();
+        }
+        if (!runId) {
+            await release();
+            return;
+        }
+        await input.database.query(
+            `UPDATE ai_threads SET active_run_id = $4, last_event_seq = 0, updated_at = NOW()
+              WHERE id = $1 AND user_id = $2 AND active_run_id = $3`,
+            [parentId, input.userId, pendingToken, runId],
+        );
+    } catch (error) {
+        await release();
+        if (isTxBlocked(error)) throw error;
+    }
+};
+
+/**
  * GET threads/:id/runs/:runId/poll?after=N — durable events of the bound backend run.
  *
  * ONE deadline (`POLL_DEADLINE_MS` from handler entry) bounds the live read and any completion replay, so a poll never
@@ -2307,6 +2446,14 @@ const pollRun = async (raw: unknown) => {
                     })));
                 }
                 await settleChildDelegation(database, thread, userId, 'completed', persisted);
+                if (thread.parent_thread_id && backend.sidecar) {
+                    await maybeStartParentSynthesis({
+                        database, sidecar: backend.sidecar, userId, childThread: thread,
+                        defaultModel: backend.model ?? DEFAULT_MODEL, signal: ctx.signal,
+                    }).catch(error => {
+                        if (isTxBlocked(error)) throw error;
+                    });
+                }
             }
             const latest = await findThread(database, threadId, userId);
             return ok({ events, lastSeq, done: true, status: 'completed', assistantMessage: finished.assistantMessage, thread: latest, ...(await childrenExtra(true)) });
@@ -2315,6 +2462,14 @@ const pollRun = async (raw: unknown) => {
         await finishRun(database, threadId, userId, normalizedRun, lastSeq, null, agentId);
         const status = terminal.type === 'run.cancelled' ? 'cancelled' : 'failed';
         await settleChildDelegation(database, thread, userId, status, null);
+        if (thread.parent_thread_id && backend.sidecar) {
+            await maybeStartParentSynthesis({
+                database, sidecar: backend.sidecar, userId, childThread: thread,
+                defaultModel: backend.model ?? DEFAULT_MODEL, signal: ctx.signal,
+            }).catch(error => {
+                if (isTxBlocked(error)) throw error;
+            });
+        }
         return ok({ events, lastSeq, done: true, status, ...(status === 'failed' ? { error: terminal.data.code ?? 'ai_run_failed' } : {}), ...(await childrenExtra(true)) });
     } catch (error) {
         if (isTxBlocked(error)) throw error;

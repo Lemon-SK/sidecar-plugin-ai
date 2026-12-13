@@ -767,7 +767,20 @@ const useConversation = (base: string, onChanged?: () => void, nameOf?: (id: Age
                 if (result.body.done === true) {
                     const refreshed = await api(`${base}/threads/${enc(parentId)}`, { signal: controller.signal });
                     if (controller.signal.aborted) return;
-                    if (refreshed.ok && isRecord(refreshed.body)) setChildren(parseThreads(refreshed.body.children));
+                    if (refreshed.ok && isRecord(refreshed.body)) {
+                        setChildren(parseThreads(refreshed.body.children));
+                        const updatedParent = parseThread(refreshed.body.item);
+                        if (updatedParent) {
+                            setThread(updatedParent);
+                            if (updatedParent.active_run_id) {
+                                const mine = ++token.current;
+                                setPhase('running');
+                                setStream('');
+                                setActivity('Synthesizing specialist results…');
+                                void poll(updatedParent.id, updatedParent.active_run_id, updatedParent.last_event_seq, mine);
+                            }
+                        }
+                    }
                     changed.current?.();
                     return;
                 }
