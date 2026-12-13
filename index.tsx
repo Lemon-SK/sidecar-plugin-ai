@@ -83,7 +83,7 @@ const modelOf = (value: unknown): string | null => {
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
 const ASSET_SLOTS = ['avatar', 'portrait', 'idle', 'thinking', 'working', 'success', 'warning', 'excited', 'offline'] as const;
 type AssetSlot = (typeof ASSET_SLOTS)[number];
-const STRIP_SLOTS: readonly string[] = ['idle', 'thinking', 'working', 'success', 'warning', 'excited', 'offline'];
+const STRIP_SLOTS: readonly AvatarState[] = ['idle', 'thinking', 'working', 'success', 'warning', 'excited', 'offline'];
 const SPRITE_STATES: readonly string[] = ['idle', 'thinking', 'working', 'success', 'warning', 'excited', 'sleepy', 'offline'];
 
 const agentIdOf = (value: unknown): AgentId => (typeof value === 'string' && AGENT_SLUG.test(value) ? value : FALLBACK_ID);
@@ -193,78 +193,125 @@ const Monogram = ({ agent, size, pulse, style, label }: { agent: AgentInfo; size
     </div>
 );
 
-type AvatarProps = { agent: AgentInfo; state?: AvatarState; size?: number; label?: string; style?: CSSProperties };
+// Share decoded art across surfaces. Versioned URLs invalidate edits, and the
+// bounded cache drops older characters as the user moves through the roster.
+const artCache = new Map<string, Promise<HTMLImageElement | null>>();
+const loadArt = (url: string) => {
+    const cached = artCache.get(url);
+    if (cached) return cached;
+    const ready = new Promise<HTMLImageElement | null>(resolve => {
+        const image = new Image();
+        image.onload = async () => {
+            try { await image.decode?.(); } catch { /* A loaded image can still be painted. */ }
+            resolve(image);
+        };
+        image.onerror = () => resolve(null);
+        image.src = url;
+    });
+    if (artCache.size >= 48) artCache.delete(artCache.keys().next().value!);
+    artCache.set(url, ready);
+    void ready.then(image => {
+        if (!image && artCache.get(url) === ready) artCache.delete(url);
+    });
+    return ready;
+};
 
-/**
- * One character, three ways. A character with a strip for the current state plays it (a single row of `frames` cells shown
- * through a `frames*100% 100%` background, stepped at `fps`; `prefers-reduced-motion` holds frame 0; `offline` is a still,
- * dimmed frame 0). Otherwise a static `avatar` (or `portrait`) image is shown. A character with no images at all, like the
- * built-in generic Assistant, gets an accent-coloured monogram / sparkle badge that pulses while thinking or working.
- * Any image that fails to load degrades to the badge.
- */
-export const AgentAvatar = ({ agent, state = 'idle', size = 64, label, style }: AvatarProps) => {
+type AvatarProps = {
+    agent: AgentInfo; state?: AvatarState; size?: number; label?: string; style?: CSSProperties;
+    preload?: boolean; previews?: Record<string, string>; previewOffline?: boolean;
+};
+type LoadedArt = { id: string; image: HTMLImageElement; strip: boolean };
+
+export const AgentAvatar = ({ agent, state = 'idle', size = 64, label, style, preload, previews, previewOffline }: AvatarProps) => {
     const reduced = useReducedMotion();
-    const [tick, setTick] = useState(0);
-    const [broken, setBroken] = useState(false);
-    const assets = agent.availableAssets;
-    const slot = stripSlot(state);
-    const stripAvailable = STRIP_SLOTS.includes(slot) && assets.includes(slot);
-    const staticSlot = assets.includes('avatar') ? 'avatar' : assets.includes('portrait') ? 'portrait' : null;
-    const mode: 'strip' | 'image' | 'badge' = broken
-        ? 'badge'
-        : stripAvailable ? 'strip' : staticSlot ? 'image' : assets.includes('idle') ? 'strip' : 'badge';
-    const activeSlot = mode === 'strip' ? (stripAvailable ? slot : 'idle') : mode === 'image' ? staticSlot! : '';
-    const url = mode === 'badge' ? '' : assetUrl(agent, activeSlot);
+    const [loaded, setLoaded] = useState<LoadedArt | null>(null);
+    const art = loaded?.id === agent.id ? loaded : null;
     const { frames, fps, pingpongStates } = agent.spriteConfig;
-    const still = state === 'offline' || reduced;
-    const sequence = useMemo(
-        () => sequenceFor(Math.max(1, frames), pingpongStates.includes(state)),
-        [frames, pingpongStates, state],
-    );
+    const pingPong = pingpongStates.includes(state);
+    const still = reduced || (state === 'offline' && !previewOffline);
+    const busy = state === 'thinking' || state === 'working';
+    const sheet = useRef<HTMLCanvasElement | null>(null);
+    const { id, assetsUpdatedAt, availableAssets } = agent;
+    const slots = availableAssets.join(',');
 
     useEffect(() => {
-        setTick(0);
-        setBroken(false);
-        if (!url) return undefined;
-        const probe = new Image();
-        probe.onerror = () => setBroken(true);
-        probe.src = url;
-        return () => { probe.onerror = null; };
-    }, [url]);
-
-    useEffect(() => {
-        if (mode !== 'strip' || still || frames < 2) return undefined;
-        const timer = window.setInterval(() => setTick(value => value + 1), Math.max(16, Math.round(1000 / fps)));
-        return () => window.clearInterval(timer);
-    }, [mode, still, frames, fps, url]);
+        let cancelled = false;
+        const urls = new Map(availableAssets.map(slot => [slot, previews?.[slot] ?? assetUrl(agent, slot)]));
+        const select = async () => {
+            for (const slot of new Set([stripSlot(state), 'idle', 'avatar', 'portrait'])) {
+                const url = urls.get(slot);
+                if (!url) continue;
+                const image = await loadArt(url);
+                if (cancelled) return;
+                if (image) {
+                    setLoaded({ id, image, strip: slot !== 'avatar' && slot !== 'portrait' });
+                    return;
+                }
+            }
+            setLoaded(null);
+        };
+        // Keep the previous frame mounted until the replacement has decoded.
+        void select();
+        if (preload) urls.forEach(url => void loadArt(url));
+        return () => { cancelled = true; };
+    }, [id, assetsUpdatedAt, slots, state, previews, preload]);
 
     const name = label ?? `${agent.displayName}, ${state}`;
-    const dim: CSSProperties = state === 'offline' ? { opacity: 0.5, filter: 'grayscale(0.85)' } : {};
+    const count = art?.strip ? frames : 1;
+    // Draw from the decoded image itself, including on hosts that disable HTTP caching.
+    // Fit a complete cell into the stage at display resolution, preserving its aspect ratio.
+    const draw = useCallback((frame: number) => {
+        const canvas = sheet.current;
+        const context = canvas?.getContext('2d');
+        if (!canvas || !context || !art) return;
+        const { image } = art;
+        const width = image.naturalWidth / count;
+        const height = image.naturalHeight;
+        const scale = canvas.width / Math.max(width, height);
+        const w = Math.round(width * scale);
+        const h = Math.round(height * scale);
+        context.clearRect(0, 0, canvas.width, canvas.height);
+        context.imageSmoothingQuality = 'high';
+        context.drawImage(image, frame * width, 0, width, height,
+            Math.round((canvas.width - w) / 2), Math.round((canvas.height - h) / 2), w, h);
+    }, [art, count]);
 
-    if (mode === 'badge') {
-        return <Monogram agent={agent} size={size} label={name} pulse={(state === 'thinking' || state === 'working') && !reduced} style={{ ...dim, ...style }} />;
-    }
-    if (mode === 'image') {
-        return (
-            <img
-                src={url}
-                alt={name}
-                width={size}
-                height={size}
-                style={{ width: size, height: size, flexShrink: 0, objectFit: 'contain', ...dim, ...style }}
-            />
-        );
-    }
-    const frame = still ? 0 : sequence[tick % sequence.length];
+    // Callback refs run before paint so a newly mounted canvas never shows an empty frame.
+    const mount = useCallback((canvas: HTMLCanvasElement | null) => {
+        sheet.current = canvas;
+        if (!canvas) return;
+        canvas.width = canvas.height = Math.round(size * (window.devicePixelRatio || 1));
+        draw(0);
+    }, [draw, size]);
+
+    useEffect(() => {
+        draw(0);
+        if (!art?.strip || frames < 2 || still) return;
+        const sequence = sequenceFor(frames, pingPong);
+        let tick = 0;
+        const timer = window.setInterval(() => {
+            tick = (tick + 1) % sequence.length;
+            draw(sequence[tick]);
+        }, 1000 / fps);
+        return () => window.clearInterval(timer);
+    }, [art, draw, frames, fps, pingPong, still]);
+
+    const accent = agent.accentColor;
     return (
-        <div
-            role="img"
-            aria-label={name}
-            style={{
-                width: size, height: size, flexShrink: 0, backgroundRepeat: 'no-repeat', backgroundImage: `url("${url}")`,
-                backgroundSize: `${Math.max(1, frames) * 100}% 100%`, backgroundPosition: `${frames > 1 ? (frame / (frames - 1)) * 100 : 0}% 0`, ...dim, ...style,
-            }}
-        />
+        <div className="sai-stage" style={{
+            position: 'relative', isolation: 'isolate', display: 'grid', placeItems: 'center', flexShrink: 0,
+            width: size, height: size, ...(state === 'offline' ? { opacity: .62, filter: 'grayscale(.8)' } : {}), ...style,
+        }}>
+            <span aria-hidden="true" className={busy ? 'sai-halo' : undefined} style={{
+                position: 'absolute', inset: '-12%', zIndex: -1, pointerEvents: 'none',
+                background: `radial-gradient(circle, ${accent}${busy ? '66' : '35'}, transparent 70%)`,
+            }} />
+            {state === 'success' && <span aria-hidden="true" className="sai-ring" style={{ position: 'absolute', inset: 0, borderRadius: '50%', border: `2px solid ${accent}`, zIndex: -1 }} />}
+            {art ? (
+                <canvas ref={mount} role="img" aria-label={name} className={busy ? 'sai-breathe' : undefined}
+                    style={{ width: size, height: size, display: 'block' }} />
+            ) : <Monogram agent={agent} size={size} label={name} pulse={busy && !reduced} />}
+        </div>
     );
 };
 
@@ -966,13 +1013,50 @@ const GLOBAL_CSS = `
 @keyframes sai-pop{from{opacity:0;transform:translateY(8px) scale(.98)}to{opacity:1;transform:none}}
 .sai-pulse{animation:sai-pulse 1.4s ease-in-out infinite}
 .sai-pop{animation:sai-pop .16s ease-out}
-@media (prefers-reduced-motion: reduce){.sai-pulse,.sai-pop{animation:none}}
+@keyframes sai-breathe{50%{transform:translateY(-2%) scale(1.018)}}
+@keyframes sai-halo{0%,100%{opacity:.55}50%{transform:scale(1.15)}}
+@keyframes sai-ring{from{opacity:1;transform:scale(.78)}to{opacity:0;transform:scale(1.22)}}
+@keyframes sai-shimmer{to{background-position:-200% 0}}
+@keyframes sai-drawer{from{opacity:0;transform:translateY(18px)}}
+.sai-breathe{animation:sai-breathe 2.8s ease-in-out infinite}
+.sai-halo{animation:sai-halo 2s ease-in-out infinite}
+.sai-ring{animation:sai-ring 1.1s ease-out both}
+.sai-drawer{animation:sai-drawer .24s ease-out}
+.sai-progress{transition:width .4s ease}
+.sai-shimmer{background-image:linear-gradient(105deg,transparent 35%,#ffffff88 50%,transparent 65%);background-size:200% 100%;animation:sai-shimmer 1.65s linear infinite}
+.sai-touch{transition:transform .18s ease,filter .18s ease,background-color .18s ease}
+.sai-touch:hover,.sai-touch:focus-visible{transform:translateY(-2px);filter:brightness(1.18);background-color:#ffffff0d}
+.sai-touch:active{transform:scale(.98)}
+.sai-touch:focus-visible{outline:2px solid #bae6fd;outline-offset:1px}
+@media (prefers-reduced-motion: reduce){
+.sai-pulse,.sai-pop,.sai-breathe,.sai-halo,.sai-ring,.sai-drawer,.sai-shimmer{animation:none}
+.sai-progress,.sai-touch{transition:none}
+.sai-touch:is(:hover,:focus-visible,:active){transform:none}
+}
 .sai-scroll{scrollbar-width:thin;scrollbar-color:#3f3f46 transparent}
 .sai-md p{margin:0 0 .6em}.sai-md p:last-child{margin-bottom:0}
 .sai-md ul,.sai-md ol{margin:0 0 .6em;padding-left:1.25em}
 .sai-md li{margin:.15em 0}
 `;
 const GlobalStyle = () => <style>{GLOBAL_CSS}</style>;
+
+const companionPresence = (conversation: ReturnType<typeof useConversation>, configured: boolean | null) => {
+    const { phase, activity, error, flash, delegations, stream } = conversation;
+    const delegating = delegations.some(item => item.status === 'running' || item.status === 'queued');
+    const state = deriveAvatarState({ configured, phase, activity: activity || stream, error, flash });
+    const avatarState = delegating && !error ? 'working' : state;
+    const presence = activity?.startsWith('Synthesizing') ? 'Synthesizing'
+        : delegating && !error ? 'Delegating' : avatarState[0].toUpperCase() + avatarState.slice(1);
+    return { avatarState, presence };
+};
+
+const Presence = ({ label, accent }: { label: string; accent: string }) => (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '3px 8px', borderRadius: 999, background: `${accent}20`, color: T.text, fontSize: 11, fontWeight: 600 }}>
+        <span className={['Working', 'Thinking', 'Delegating', 'Synthesizing'].includes(label) ? 'sai-pulse' : undefined}
+            style={{ width: 6, height: 6, background: accent, borderRadius: '50%', boxShadow: `0 0 6px ${accent}` }} />
+        {label}
+    </span>
+);
 
 const inputStyle: CSSProperties = {
     width: '100%', boxSizing: 'border-box', background: T.bg, color: T.text, border: `1px solid ${T.borderHi}`,
@@ -1114,7 +1198,7 @@ const StatusPillSmall = ({ status, progress }: { status: DelegationStatus | null
     if (!status || !label) return null;
     return (
         <span
-            className={status === 'running' ? 'sai-pulse' : undefined}
+            className={status === 'running' || status === 'queued' ? 'sai-pulse' : undefined}
             style={{ flexShrink: 0, fontSize: 10.5, fontWeight: 600, padding: '0 7px', borderRadius: 999, border: `1px solid ${STATUS_TONE[status]}88`, color: STATUS_TONE[status], whiteSpace: 'nowrap' }}
         >
             {label}
@@ -1140,31 +1224,36 @@ const DelegationCards = ({ items, lookup, onOpen, compact = false }: DelegationC
                 const specialist = lookup(item.agentId);
                 const by = item.delegatedBy ? lookup(item.delegatedBy) : null;
                 const open = item.childThreadId;
+                const action: CSSProperties = {
+                    alignSelf: 'flex-start', padding: '5px 10px', borderRadius: 8, background: `${specialist.accentColor}20`,
+                    color: T.text, border: `1px solid ${specialist.accentColor}44`, cursor: 'pointer', fontSize: 12, fontWeight: 600, textDecoration: 'none',
+                };
                 return (
                     <article
-                        key={item.key}
+                        key={item.key} className="sai-pop"
                         data-delegation-status={item.status}
-                        style={{ display: 'flex', gap: 10, alignItems: 'flex-start', padding: compact ? 8 : 10, borderRadius: 12, background: T.panel, border: `1px solid ${specialist.accentColor}66`, borderLeft: `3px solid ${specialist.accentColor}` }}
+                        style={{ display: 'flex', gap: compact ? 10 : 16, alignItems: 'flex-start', padding: compact ? 12 : 16, borderRadius: 16, background: `linear-gradient(115deg, ${specialist.accentColor}1f, transparent 65%), ${T.panel}`, border: `1px solid ${specialist.accentColor}66`, borderLeft: `3px solid ${specialist.accentColor}` }}
                     >
-                        <AgentAvatar agent={specialist} state={delegationAvatarState(item.status)} size={compact ? 36 : 44} />
-                        <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <AgentAvatar agent={specialist} state={delegationAvatarState(item.status)} preload={item.status === 'running' || item.status === 'queued'} size={compact ? 46 : 68} />
+                        <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 8 }}>
                             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 12, fontWeight: 600 }}>
-                                <span style={{ color: by?.accentColor ?? T.muted }}>{by?.displayName ?? 'Delegated'}</span>
-                                <span aria-hidden="true" style={{ color: T.dim }}>→</span>
-                                <span style={{ color: specialist.accentColor }}>{specialist.displayName}</span>
+                                <span style={{ padding: '4px 9px', borderRadius: 9, background: T.card, overflowWrap: 'anywhere' }}>
+                                    {by?.displayName ?? 'Parent'} <span style={{ color: T.muted }}>→</span> <span style={{ color: specialist.accentColor }}>{specialist.displayName}</span>
+                                </span>
                                 <ModelBadge model={item.model} />
                                 <StatusPillSmall status={item.status} progress={item.progress} />
                             </div>
                             <div style={{ fontSize: 13.5, color: T.text, overflowWrap: 'anywhere' }}>{item.title}</div>
                             <div role="progressbar" aria-label={`${item.title} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={item.progress} style={{ height: 5, borderRadius: 999, background: T.raised, overflow: 'hidden' }}>
-                                <div style={{ width: `${item.progress}%`, height: '100%', background: STATUS_TONE[item.status], transition: 'width .4s ease' }} />
+                                <div className={item.status === 'running' ? 'sai-progress sai-shimmer' : 'sai-progress'}
+                                    style={{ width: `${item.progress}%`, height: '100%', borderRadius: 999, backgroundColor: item.status === 'running' ? specialist.accentColor : STATUS_TONE[item.status] }} />
                             </div>
                             {item.summary ? <div style={{ fontSize: 12, color: T.muted, overflowWrap: 'anywhere', display: '-webkit-box', WebkitLineClamp: compact ? 2 : 3, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{item.summary}</div> : null}
                             {open ? (
                                 onOpen ? (
-                                    <button type="button" onClick={() => onOpen(open)} style={{ alignSelf: 'flex-start', background: 'transparent', border: 0, padding: 0, color: '#7dd3fc', cursor: 'pointer', fontSize: 12.5, fontWeight: 600 }}>Open thread →</button>
+                                    <button type="button" className="sai-touch" onClick={() => onOpen(open)} style={action}>Open thread →</button>
                                 ) : (
-                                    <a href={threadHref(open)} style={{ alignSelf: 'flex-start', color: '#7dd3fc', fontSize: 12.5, fontWeight: 600, textDecoration: 'none' }}>Open thread →</a>
+                                    <a className="sai-touch" href={threadHref(open)} style={action}>Open thread →</a>
                                 )
                             ) : null}
                         </div>
@@ -1243,7 +1332,7 @@ const Transcript = ({ agent, lookup, messages, stream, activity, phase, compact 
                 if (message.role === 'user') {
                     return (
                         <Fragment key={message.id}>
-                            <div style={{ alignSelf: 'flex-end', maxWidth: '86%', background: T.raised, borderRadius: '14px 14px 4px 14px', padding: '8px 12px', opacity: message.local ? 0.7 : 1 }}>
+                            <div className="sai-pop" style={{ alignSelf: 'flex-end', maxWidth: '86%', background: `linear-gradient(115deg, ${agent.accentColor}22, transparent), ${T.raised}`, border: `1px solid ${agent.accentColor}30`, borderRadius: '14px 14px 4px 14px', padding: '8px 12px', opacity: message.local ? 0.7 : 1 }}>
                                 <div style={{ fontSize: 14, lineHeight: 1.5, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', color: T.text }}>{message.content}</div>
                             </div>
                             <DelegationCards items={anchored} lookup={lookup} onOpen={onOpenThread} compact={compact} />
@@ -1253,7 +1342,7 @@ const Transcript = ({ agent, lookup, messages, stream, activity, phase, compact 
                 const speaker = message.agent_id ? lookup(message.agent_id) : agent;
                 return (
                     <Fragment key={message.id}>
-                        <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+                        <div className="sai-pop" style={{ display: 'flex', gap: 11, alignItems: 'flex-start', padding: '6px 0' }}>
                             <AgentFace agent={speaker} size={compact ? 26 : 30} />
                             <div style={{ minWidth: 0, flex: 1 }}>
                                 <div style={{ fontSize: 11, color: speaker.accentColor, fontWeight: 600, marginBottom: 2 }}>{speaker.displayName}</div>
@@ -1266,8 +1355,8 @@ const Transcript = ({ agent, lookup, messages, stream, activity, phase, compact 
             })}
             <DelegationCards items={trailingDelegations} lookup={lookup} onOpen={onOpenThread} compact={compact} />
             {busy ? (
-                <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
-                    <AgentFace agent={agent} size={compact ? 26 : 30} />
+                <div className="sai-pop" style={{ display: 'flex', gap: 12, alignItems: 'flex-start', padding: 12, background: `${agent.accentColor}0d`, borderRadius: '4px 16px 16px', border: `1px solid ${agent.accentColor}22` }}>
+                    <AgentAvatar agent={agent} state={activity || stream ? 'working' : 'thinking'} size={compact ? 36 : 48} />
                     <div style={{ minWidth: 0, flex: 1 }}>
                         <div style={{ fontSize: 11, color: agent.accentColor, fontWeight: 600, marginBottom: 2 }}>{agent.displayName}</div>
                         {stream ? <Markdown text={stream} /> : null}
@@ -1374,12 +1463,12 @@ const PromptChips = ({ agent, onPick, compact = false }: { agent: AgentInfo; onP
     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
         {agent.suggestedPrompts.slice(0, compact ? 2 : 3).map(prompt => (
             <button
-                key={prompt}
+                key={prompt} className="sai-touch"
                 type="button"
                 onClick={() => onPick(prompt)}
-                style={{ textAlign: 'left', padding: '6px 11px', borderRadius: 999, border: `1px solid ${agent.accentColor}66`, background: 'transparent', color: T.text, fontSize: 12.5, cursor: 'pointer', lineHeight: 1.35 }}
+                style={{ flex: compact ? '1 1 100%' : '1 1 155px', display: 'flex', justifyContent: 'space-between', gap: 8, overflowWrap: 'anywhere', textAlign: 'left', padding: compact ? 10 : 14, borderRadius: 13, border: `1px solid ${agent.accentColor}44`, background: `linear-gradient(145deg, ${agent.accentColor}14, transparent), ${T.card}`, color: T.text, fontSize: 12.5, cursor: 'pointer', lineHeight: 1.35 }}
             >
-                {prompt}
+                {prompt}<span aria-hidden="true" style={{ color: agent.accentColor }}>↗</span>
             </button>
         ))}
     </div>
@@ -1432,7 +1521,7 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
     const loadedFor = useRef<AgentId | null>(null);
     const pageContext = useMemo(() => parsePageContext(currentPath), [currentPath]);
     const configured = status ? status.mode !== 'unconfigured' : null;
-    const avatarState = deriveAvatarState({ configured, phase: conversation.phase, activity: conversation.activity, error: conversation.error, flash: conversation.flash });
+    const { avatarState, presence } = companionPresence(conversation, configured);
 
     // Restore this character's quick thread the first time the panel opens and whenever the character changes.
     useEffect(() => {
@@ -1484,10 +1573,10 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
             <GlobalStyle />
             {open ? (
                 <section
-                    className="sai-pop"
+                    className="sai-drawer"
                     aria-label="Sidecar AI"
                     style={{
-                        position: 'fixed', right: 16, bottom: 88, zIndex: 70, width: 'min(25rem, calc(100vw - 2rem))', maxHeight: '75vh',
+                        position: 'fixed', right: 16, bottom: 104, zIndex: 70, width: 'min(25rem, calc(100vw - 2rem))', maxHeight: 'min(75vh, calc(100dvh - 118px))',
                         display: 'flex', flexDirection: 'column', background: T.card, color: T.text, border: `1px solid ${T.borderHi}`,
                         borderRadius: 18, boxShadow: '0 24px 60px rgba(0,0,0,.55)', overflow: 'hidden',
                     }}
@@ -1502,12 +1591,12 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
                         <button type="button" onClick={toggle} aria-label="Close" title="Close" style={{ background: 'transparent', border: 0, color: T.muted, cursor: 'pointer', padding: 4 }}><Icon path={ICON.close} /></button>
                     </header>
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '6px 10px', borderBottom: `1px solid ${T.border}`, overflowX: 'auto' }} className="sai-scroll" role="tablist" aria-label="Characters">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '9px 14px', borderBottom: `1px solid ${T.border}`, overflowX: 'auto' }} className="sai-scroll" role="tablist" aria-label="Characters">
                         {roster.length > 1 ? roster.map(item => (
                             <button
                                 key={item.id}
                                 type="button"
-                                role="tab"
+                                role="tab" className="sai-touch"
                                 aria-selected={item.id === agentId}
                                 title={item.displayName}
                                 onClick={() => choose(item.id)}
@@ -1516,17 +1605,17 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
                                     border: `1.5px solid ${item.id === agentId ? item.accentColor : 'transparent'}`, opacity: item.id === agentId ? 1 : 0.75,
                                 }}
                             >
-                                <AgentAvatar agent={item} state={configured === false ? 'offline' : 'idle'} size={34} />
+                                <AgentAvatar agent={item} state={item.id === agentId ? avatarState : configured === false ? 'offline' : 'idle'} size={38} />
                             </button>
                         )) : null}
                         <span style={{ marginLeft: 'auto', flexShrink: 0 }}><StatusPill status={status} loading={loading} /></span>
                     </div>
 
                     {pageContext ? (
-                        <div style={{ padding: '6px 12px 0' }}>
+                        <div style={{ padding: '10px 14px 0' }}>
                             <button
                                 type="button"
-                                aria-pressed={usePage}
+                                className="sai-touch" aria-pressed={usePage}
                                 onClick={() => setUsePage(value => !value)}
                                 title="Share what you are looking at with this conversation"
                                 style={{
@@ -1539,7 +1628,7 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
                         </div>
                     ) : null}
 
-                    <div className="sai-scroll" style={{ flex: 1, minHeight: 140, overflowY: 'auto', padding: 12 }}>
+                    <div className="sai-scroll" style={{ flex: 1, minHeight: 70, overflowY: 'auto', padding: 15 }}>
                         {conversation.messages.length === 0 && conversation.phase === 'idle' ? (
                             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                                 <div style={{ fontSize: 14, lineHeight: 1.5, color: T.muted }}>{agent.greeting}</div>
@@ -1573,14 +1662,17 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
                 type="button"
                 onClick={toggle}
                 aria-label={open ? 'Close Sidecar AI' : `Open Sidecar AI with ${agent.displayName}`}
-                aria-expanded={open}
+                aria-expanded={open} className="sai-touch"
                 style={{
-                    position: 'fixed', right: 16, bottom: 16, zIndex: 70, display: 'flex', alignItems: 'center', gap: 8, padding: '4px 14px 4px 4px', cursor: 'pointer',
-                    background: T.card, color: T.text, border: `1.5px solid ${agent.accentColor}`, borderRadius: 999, boxShadow: `0 8px 24px rgba(0,0,0,.45), 0 0 0 3px ${agent.accentColor}1f`,
+                    position: 'fixed', right: 16, bottom: 16, zIndex: 70, display: 'flex', alignItems: 'center', gap: 8, padding: '5px 16px 5px 6px', maxWidth: 'calc(100vw - 32px)', cursor: 'pointer',
+                    background: `linear-gradient(115deg, ${agent.accentColor}33, transparent 75%), ${T.card}`, color: T.text, border: `1px solid ${agent.accentColor}99`, borderRadius: 999, boxShadow: `0 8px 24px rgba(0,0,0,.45), 0 0 0 3px ${agent.accentColor}1f`,
                 }}
             >
-                <AgentAvatar agent={agent} state={avatarState} size={52} />
-                <span style={{ fontSize: 13.5, fontWeight: 600 }}>{agent.displayName}</span>
+                <AgentAvatar preload agent={agent} state={avatarState} size={64} style={{ borderRadius: '50%', boxShadow: `0 0 0 1px ${agent.accentColor}66` }} />
+                <span style={{ display: 'grid', justifyItems: 'start', gap: 3, minWidth: 0 }}>
+                    <span style={{ maxWidth: '100%', whiteSpace: 'nowrap', textOverflow: 'ellipsis', overflow: 'hidden', fontSize: 13.5, fontWeight: 600 }}>{agent.displayName}</span>
+                    {avatarState === 'working' || avatarState === 'thinking' ? <Presence label={presence} accent={agent.accentColor} /> : null}
+                </span>
             </button>
         </>
     );
@@ -1902,7 +1994,7 @@ const ModelPicker = ({ value, catalog, onChange }: { value: string; catalog: Mod
 };
 
 const ModelBadge = ({ model }: { model: string | null }) => (model ? (
-    <span title={`Uses model ${model}`} style={{ fontSize: 10.5, fontWeight: 500, color: T.muted, border: `1px solid ${T.border}`, borderRadius: 999, padding: '0 6px', maxWidth: '14rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'inline-block', verticalAlign: 'middle' }}>{model}</span>
+    <span title={`Uses model ${model}`} style={{ fontSize: 10.5, fontWeight: 500, color: T.muted, border: `1px solid ${T.border}`, borderRadius: 999, padding: '0 6px', maxWidth: 'min(14rem, 100%)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'inline-block', verticalAlign: 'middle' }}>{model}</span>
 ) : null);
 
 const SPRITE_STATE_LABEL: Record<string, string> = { sleepy: 'sleepy (offline strip)' };
@@ -1930,6 +2022,62 @@ const formFrom = (agent: AgentInfo | null): FormState => ({
 });
 
 type Notice = { tone: 'ok' | 'error'; text: string };
+
+const AnimationPreview = ({ agent, form, files, removals }: {
+    agent: AgentInfo | null; form: FormState; files: Partial<Record<AssetSlot, File>>; removals: AssetSlot[];
+}) => {
+    const [state, setState] = useState<AvatarState>('idle');
+    const [previews, setPreviews] = useState<Record<string, string>>({});
+    const reduced = useReducedMotion();
+    useEffect(() => {
+        const urls: Record<string, string> = {};
+        for (const [slot, file] of Object.entries(files)) {
+            if (file && IMAGE_MIMES.includes(file.type) && file.size <= MAX_ASSET_BYTES) urls[slot] = URL.createObjectURL(file);
+        }
+        setPreviews(urls);
+        return () => {
+            for (const url of Object.values(urls)) {
+                artCache.delete(url);
+                URL.revokeObjectURL(url);
+            }
+        };
+    }, [files]);
+
+    const availableAssets = ASSET_SLOTS.filter(slot => !removals.includes(slot) && (files[slot] ? previews[slot] : agent?.availableAssets.includes(slot)));
+    const accent = HEX_COLOR.test(form.accentColor) ? form.accentColor : FALLBACK_AGENT.accentColor;
+    const frames = Number(form.frames);
+    const fps = Number(form.fps);
+    const preview: AgentInfo = {
+        ...(agent ?? FALLBACK_AGENT), id: agent?.id ?? 'preview', displayName: form.displayName.trim() || FALLBACK_AGENT.displayName,
+        accentColor: accent, availableAssets,
+        spriteConfig: {
+            frames: Number.isInteger(frames) && frames >= 1 && frames <= 64 ? frames : DEFAULT_SPRITE.frames,
+            fps: Number.isInteger(fps) && fps >= 1 && fps <= 60 ? fps : DEFAULT_SPRITE.fps,
+            pingpongStates: form.pingpong,
+        },
+    };
+    const hasStrip = preview.availableAssets.includes(state);
+    return (
+        <section aria-label="Live Animation Preview" style={{ padding: 14, borderRadius: 14, border: `1px solid ${accent}44`, background: `linear-gradient(105deg, ${accent}1f, transparent), ${T.panel}`, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 18 }}>
+            <AgentAvatar agent={preview} state={state} previews={previews} preload previewOffline size={132} />
+            <div style={{ display: 'grid', gap: 10, flex: '1 1 230px', minWidth: 0 }}>
+                <strong style={{ fontSize: 14 }}>Live Animation Preview</strong>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {STRIP_SLOTS.map(slot => (
+                        <button key={slot} type="button" className="sai-touch" aria-pressed={state === slot} onClick={() => setState(slot)}
+                            style={{ fontSize: 12, textTransform: 'capitalize', padding: '5px 9px', cursor: 'pointer', borderRadius: 9, color: T.text, border: `1px solid ${state === slot ? accent : T.borderHi}`, background: state === slot ? `${accent}33` : T.card }}>
+                            {slot}
+                        </button>
+                    ))}
+                </div>
+                <div role="status" style={{ fontSize: 12, color: T.muted }}>
+                    {hasStrip ? `${preview.spriteConfig.frames} frames · ${preview.spriteConfig.fps} fps` : 'No strip for this state. Showing fallback art.'}
+                    {reduced ? ' Motion reduced.' : state === 'offline' && hasStrip ? ' Offline stays still outside the editor.' : ''}
+                </div>
+            </div>
+        </section>
+    );
+};
 
 const CharacterForm = ({ base, agent, existingIds, models, onSaved, onCancel }: {
     base: string;
@@ -2095,6 +2243,8 @@ const CharacterForm = ({ base, agent, existingIds, models, onSaved, onCancel }: 
                     </div>
                 </div>
             </fieldset>
+
+            <AnimationPreview agent={agent} form={form} files={files} removals={removals} />
 
             <fieldset style={{ border: `1px solid ${T.border}`, borderRadius: 12, padding: 12, margin: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <legend style={{ padding: '0 6px', fontSize: 12, fontWeight: 600, color: T.muted }}>Images (PNG, JPEG or WebP, up to 2.5 MB each)</legend>
@@ -2585,7 +2735,7 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
     useEffect(() => { if (threadId) void loadThreads(); }, [threadId, loadThreads]);
 
     const configured = status ? status.mode !== 'unconfigured' : null;
-    const avatarState = deriveAvatarState({ configured, phase: conversation.phase, activity: conversation.activity, error: conversation.error, flash: conversation.flash });
+    const { avatarState, presence } = companionPresence(conversation, configured);
     const busy = conversation.phase === 'running' || conversation.phase === 'sending';
 
     const chooseAgent = (next: AgentId) => {
@@ -2672,10 +2822,10 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
         return (
             <li
                 key={item.id}
-                data-thread-depth={depth}
-                style={{ display: 'flex', alignItems: 'center', gap: 2, borderRadius: 10, background: active ? T.raised : 'transparent', ...(child ? { marginLeft: 14 + (depth - 1) * 10, borderLeft: `2px solid ${specialist.accentColor}88`, borderRadius: '2px 10px 10px 2px' } : {}) }}
+                data-thread-depth={depth} className="sai-touch"
+                style={{ display: 'flex', alignItems: 'center', gap: 2, borderRadius: 10, backgroundColor: active ? `${specialist.accentColor}20` : undefined, ...(child ? { marginLeft: Math.min(12 * depth, 60), borderLeft: `2px solid ${specialist.accentColor}88`, borderRadius: '2px 10px 10px 2px' } : {}) }}
             >
-                {child ? <span aria-hidden="true" style={{ width: 8, height: 2, background: `${specialist.accentColor}88`, marginLeft: -2, flexShrink: 0 }} /> : null}
+                {child ? <span aria-hidden="true" style={{ width: 12, height: 1, background: `${specialist.accentColor}aa`, marginLeft: -2, flexShrink: 0 }} /> : null}
                 {child ? <span style={{ flexShrink: 0, marginLeft: 4 }}><AgentAvatar agent={specialist} state={delegationAvatarState(item.delegation_status)} size={22} /></span> : null}
                 <button
                     type="button"
@@ -2683,8 +2833,8 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                     aria-current={active ? 'true' : undefined}
                     style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2, padding: child ? '5px 6px' : '7px 8px', background: 'transparent', border: 0, color: T.text, cursor: 'pointer', textAlign: 'left' }}
                 >
-                    <span style={{ fontSize: child ? 12.5 : 13.5, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.title}</span>
-                    <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: T.muted }}>
+                    <span style={{ maxWidth: '100%', fontWeight: active ? 650 : 500, fontSize: child ? 12.5 : 13.5, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.title}</span>
+                    <span style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', overflowWrap: 'anywhere', fontSize: 11, color: T.muted }}>
                         <span style={{ padding: '0 7px', borderRadius: 999, border: `1px solid ${specialist.accentColor}88`, color: specialist.accentColor, fontWeight: 600 }}>{specialist.displayName}</span>
                         {child || orphan ? <StatusPillSmall status={item.delegation_status} progress={item.delegation_progress} /> : null}
                         {orphan ? <span style={{ padding: '0 6px', borderRadius: 999, border: `1px solid ${T.borderHi}`, color: T.dim }}>Delegated</span> : null}
@@ -2741,19 +2891,19 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
             <aside className="app-panel" style={{ display: 'flex', flexDirection: 'column', minWidth: 0, maxHeight: narrow ? '26rem' : 'calc(100vh - 9rem)', minHeight: narrow ? undefined : 520, overflow: 'hidden' }}>
                 <div style={{ padding: 12, borderBottom: `1px solid ${T.border}`, display: 'flex', flexDirection: 'column', gap: 6 }}>
                     <div style={{ fontSize: 11, fontWeight: 600, letterSpacing: '.06em', textTransform: 'uppercase', color: T.muted }}>Characters</div>
-                    <div style={{ display: 'grid', gridTemplateColumns: narrow ? 'repeat(3, minmax(0,1fr))' : 'minmax(0,1fr)', gap: 4 }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: narrow ? 'repeat(3, minmax(0,1fr))' : 'minmax(0,1fr)', gap: 6, maxHeight: '30vh', overflowY: 'auto', padding: 3 }}>
                         {roster.map(item => (
                             <button
                                 key={item.id}
                                 type="button"
-                                aria-pressed={item.id === agentId}
+                                aria-pressed={item.id === agentId} className="sai-touch"
                                 onClick={() => chooseAgent(item.id)}
                                 style={{
-                                    display: 'flex', alignItems: 'center', gap: 8, padding: '4px 8px 4px 4px', borderRadius: 12, cursor: 'pointer', textAlign: 'left', color: T.text,
-                                    background: item.id === agentId ? `${item.accentColor}26` : 'transparent', border: `1px solid ${item.id === agentId ? item.accentColor : 'transparent'}`,
+                                    display: 'flex', alignItems: 'center', flexDirection: narrow ? 'column' : 'row', gap: 9, padding: 7, overflowWrap: 'anywhere', borderRadius: 12, cursor: 'pointer', textAlign: 'left', color: T.text,
+                                    background: item.id === agentId ? `linear-gradient(110deg, ${item.accentColor}33, ${item.accentColor}09)` : T.panel, border: `1px solid ${item.id === agentId ? item.accentColor : 'transparent'}`,
                                 }}
                             >
-                                <AgentAvatar agent={item} state={configured === false ? 'offline' : item.id === agentId ? avatarState : 'idle'} size={narrow ? 32 : 40} />
+                                <AgentAvatar agent={item} state={configured === false ? 'offline' : item.id === agentId ? avatarState : 'idle'} size={narrow ? 38 : 48} />
                                 <span style={{ minWidth: 0, display: 'flex', flexDirection: 'column' }}>
                                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13.5, fontWeight: 600 }}>
                                         <span style={{ width: 8, height: 8, borderRadius: '50%', background: item.accentColor, flexShrink: 0 }} />
@@ -2786,14 +2936,17 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
             {/* Main pane */}
             <main className="app-panel" style={{ display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: narrow ? 460 : 520, height: narrow ? undefined : 'calc(100vh - 9rem)', overflow: 'hidden' }}>
                 <header style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', padding: '12px 16px', borderBottom: `1px solid ${T.border}`, background: `linear-gradient(135deg, ${agent.accentColor}1f, transparent 60%)` }}>
-                    <AgentAvatar agent={agent} state={avatarState} size={narrow ? 56 : 72} />
+                    <AgentAvatar agent={agent} state={avatarState} preload size={narrow ? 60 : 80} style={{ borderRadius: 22, background: `${agent.accentColor}12`, boxShadow: `inset 0 0 0 1px ${agent.accentColor}33` }} />
                     <div style={{ minWidth: 0, flex: 1 }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                             <h1 style={{ margin: 0, fontSize: 19, fontWeight: 600 }}>{agent.displayName}</h1>
+                            <Presence label={presence} accent={agent.accentColor} />
                             <StatusPill status={status} loading={loading} />
+                        </div>
+                        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginTop: 5 }}>
+                            {agent.role && <span style={{ padding: '2px 8px', borderRadius: 8, background: `${agent.accentColor}18`, fontSize: 12, color: T.text }}>{agent.role}</span>}
                             <ModelBadge model={agent.model} />
                         </div>
-                        <div style={{ fontSize: 13, color: T.muted, marginTop: 2 }}>{agent.role}</div>
                     </div>
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                         <button type="button" className="app-secondary-button app-touch-target" disabled={importing} onClick={() => void importLegacy()}>
@@ -2817,9 +2970,11 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                     {conversation.phase === 'loading' ? <p style={{ fontSize: 13, color: T.muted }}>Loading conversation…</p> : null}
                     {thread ? <ChildBanner thread={thread} parent={conversation.parent} lookup={lookup} onBack={openById} /> : null}
                     {showEmpty && conversation.delegations.length === 0 ? (
-                        <div style={{ maxWidth: 560, margin: '24px auto', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14, textAlign: 'center' }}>
-                            <AgentAvatar agent={agent} state={avatarState === 'idle' ? 'excited' : avatarState} size={120} />
-                            <div style={{ fontSize: 15, lineHeight: 1.55, color: T.muted }}>{agent.greeting}</div>
+                        <div style={{ maxWidth: 640, margin: '10px auto', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14, textAlign: 'center' }}>
+                            <div key={agent.id} className="sai-pop" style={{ width: '100%', display: 'grid', justifyItems: 'center', padding: '10px 0', background: `radial-gradient(ellipse closest-side, ${agent.accentColor}26, transparent)` }}>
+                                <AgentAvatar agent={agent} state={avatarState === 'idle' && agent.availableAssets.includes('excited') ? 'excited' : avatarState} size={narrow ? 144 : 188} />
+                            </div>
+                            <div style={{ fontSize: narrow ? 18 : 21, fontWeight: 600, lineHeight: 1.4, maxWidth: 510, overflowWrap: 'anywhere' }}>{agent.greeting}</div>
                             <div style={{ display: 'flex', justifyContent: 'center' }}><PromptChips agent={agent} onPick={send} /></div>
                         </div>
                     ) : (
@@ -2888,13 +3043,13 @@ export const AiDashboardWidget = ({ apiBase }: WidgetProps) => {
     return (
         <section className="app-panel" data-ai-summary style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: 16, color: T.text }}>
             <GlobalStyle />
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                <AgentAvatar agent={agent} state={configured === false ? 'offline' : 'idle'} size={56} />
-                <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ fontSize: 15, fontWeight: 600 }}>Sidecar AI</div>
-                    <div style={{ fontSize: 12, color: T.muted }}>{agent.displayName} · {agent.role}</div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: 12, borderRadius: 16, border: `1px solid ${agent.accentColor}33`, background: `linear-gradient(125deg, ${agent.accentColor}20, transparent), ${T.panel}` }}>
+                <AgentAvatar preload agent={agent} state={configured === false ? 'offline' : 'idle'} size={82} />
+                <div style={{ minWidth: 0, flex: 1, overflowWrap: 'anywhere' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6, fontSize: 11, color: T.muted }}>Sidecar AI <StatusPill status={status} loading={loading} /></div>
+                    <div style={{ fontSize: 17, marginTop: 4, fontWeight: 650 }}>{agent.displayName}</div>
+                    <div style={{ fontSize: 12, color: T.muted }}>{agent.role}</div>
                 </div>
-                <StatusPill status={status} loading={loading} />
             </div>
 
             {failed ? (
@@ -2907,7 +3062,7 @@ export const AiDashboardWidget = ({ apiBase }: WidgetProps) => {
                 <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
                     {threads.map(item => (
                         <li key={item.id}>
-                            <a href={PAGE_HREF} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 8px', borderRadius: 10, color: T.text, textDecoration: 'none' }}>
+                            <a className="sai-touch" href={threadHref(item.id)} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 8px', borderRadius: 10, color: T.text, textDecoration: 'none' }}>
                                 <AgentFace agent={lookup(item.agent_id)} size={22} />
                                 <span style={{ flex: 1, minWidth: 0, fontSize: 13.5, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.title}</span>
                                 <span style={{ fontSize: 11, color: T.muted, flexShrink: 0 }}>{relativeTime(item.updated_at)}</span>
@@ -2917,7 +3072,7 @@ export const AiDashboardWidget = ({ apiBase }: WidgetProps) => {
                 </ul>
             )}
 
-            <a href={PAGE_HREF} className="app-primary-button app-touch-target" style={{ marginTop: 'auto', alignSelf: 'flex-start', textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <a href={PAGE_HREF} className="app-primary-button app-touch-target" style={{ marginTop: 'auto', justifyContent: 'center', textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <Icon path={ICON.expand} size={14} /> Open Sidecar AI
             </a>
         </section>
