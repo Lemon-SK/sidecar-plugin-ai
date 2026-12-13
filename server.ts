@@ -714,6 +714,9 @@ const joinParts = (...parts: string[]): string | null => {
 };
 
 const formatDateShort = (value: unknown): string => {
+    if (value instanceof Date) {
+        return Number.isFinite(value.getTime()) ? value.toISOString().replace('T', ' ').slice(0, 16) + 'Z' : '';
+    }
     if (typeof value !== 'string' || !value.trim()) return '';
     const parsed = Date.parse(value);
     if (!Number.isFinite(parsed)) return clip(value, 32);
@@ -1585,7 +1588,7 @@ const startHandoff = async (input: {
         messages: [{ role: 'user', content: handoff.task.slice(0, MAX_PROMPT) }],
         context: childContextItems.map(item => ({ kind: item.kind, label: item.label.slice(0, 300), detail: item.detail ? item.detail.slice(0, 500) : null })),
         model,
-        ref: { threadId: childId, ownerId: userId, ...(userMessageId ? { userMessageId } : {}), runId: crypto.randomUUID() },
+        ref: { threadId: childId, ownerId: userId, ...(userMessageId ? { userMessageId } : {}) },
     };
     const timer = timeoutController(CREATE_RUN_TIMEOUT_MS, input.signal);
     let runId: string | null = null;
@@ -1833,12 +1836,11 @@ const postMessage = async (raw: unknown) => {
 
         /* ---- sidecar-ai backend: an asynchronous durable run ---- */
         if (backend.mode === 'sidecar_ai' && backend.sidecar && reservationToken) {
-            // The v1 body: agent, messages, context, model?, ref and (v2.1) `team` (protocol.ts:68) when >= 2 identities are enabled.
-            // A character's own model wins over the global default; `agent.model` is deliberately left out (top-level `model` only).
+            // Omit `ref.runId` and `team` in standalone plugin mode: `sidecar-ai`'s built-in tools require the legacy host `/api/ai/v1`
+            // authorizer (which returns `sidecar_auth_failed` without it). Delegation runs through our plugin handoff blocks + live `ctx.host` context instead.
             const effectiveModel = agent.model ?? backend.model ?? null;
             // Delegation is for root threads only (depth 0): a child thread never delegates further.
             const isRoot = !thread.parent_thread_id;
-            const team = isRoot ? teamPayload(await loadTeamAgents(database)) : null;
             const roster = isRoot ? await loadCharacters(database) : [];
             const others = roster.filter(item => item.id !== agentId);
             const instructions = `${roster.length >= 2 && others.length >= 1 ? `${agent.systemPrompt}\n${handoffInstructions(others)}` : agent.systemPrompt}${contextInstructionNote(contextItems)}`;
@@ -1847,8 +1849,7 @@ const postMessage = async (raw: unknown) => {
                 messages: capHistory(history),
                 context: contextItems.map(item => ({ kind: item.kind, label: item.label.slice(0, 300), detail: item.detail ? item.detail.slice(0, 500) : null })),
                 ...(effectiveModel ? { model: effectiveModel } : {}),
-                ref: { threadId, ownerId: userId, userMessageId, runId: crypto.randomUUID() },
-                ...(team ? { team } : {}),
+                ref: { threadId, ownerId: userId, userMessageId },
             };
             const timer = timeoutController(CREATE_RUN_TIMEOUT_MS, ctx.signal);
             let runId: string | null = null;
