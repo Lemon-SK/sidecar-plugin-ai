@@ -3447,8 +3447,8 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                 color: T.text, position: 'relative', display: 'grid',
                 gridTemplateColumns: narrow ? 'minmax(0,1fr)' : '264px minmax(0,1fr)', gap: 0,
                 gridTemplateRows: 'minmax(0,1fr)', minWidth: 0, minHeight: 0,
-                // Reserve the host's page padding, title, subtitle and header margin.
-                height: narrow ? 'max(30rem, calc(100dvh - 13.25rem))' : 'calc(100dvh - 13.25rem)',
+                // Reserve only the host's page padding (and mobile top bar when narrow) so the workspace fills the viewport.
+                height: narrow ? 'max(28rem, calc(100dvh - 5.5rem))' : 'calc(100dvh - 4rem)',
                 overflow: 'hidden', background: T.bg, border: `1px solid ${T.border}`, borderRadius: 16, boxSizing: 'border-box',
             }}
         >
