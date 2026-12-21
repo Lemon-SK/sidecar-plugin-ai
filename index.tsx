@@ -19,7 +19,7 @@
  * Every data call is a same-origin `fetch` against `/api/p/plugin.ai/...` — this plugin's own `server.ts`, behind the
  * host's permission gate. No key or signing secret ever reaches this file.
  */
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 
 /* -------------------------------------------------------------------------- */
@@ -1004,23 +1004,56 @@ const deriveAvatarState = (input: { configured: boolean | null; phase: Phase; ac
 /* -------------------------------------------------------------------------- */
 
 const T = {
-    bg: '#09090b', panel: '#111113', card: '#18181b', raised: '#27272a', border: '#27272a', borderHi: '#3f3f46',
-    text: '#f4f4f5', muted: '#a1a1aa', dim: '#71717a', ok: '#34d399', warn: '#fbbf24', danger: '#f87171',
+    bg: '#09090b', canvas: '#0d0d10', panel: '#111114', card: '#16161a', raised: '#222227', border: '#26262b', borderHi: '#383840',
+    hairline: 'rgba(255,255,255,0.07)', hairlineHi: 'rgba(255,255,255,0.13)',
+    text: '#f4f4f5', muted: '#a1a1aa', dim: '#8b8b94', ok: '#34d399', warn: '#fbbf24', danger: '#f87171',
 };
+
+const cssVars = (vars: Record<string, string>): CSSProperties => vars as CSSProperties;
+
+const hexLuminance = (hex: string): number | null => {
+    const match = /^#([0-9a-fA-F]{6})$/.exec(hex);
+    if (!match) return null;
+    const value = parseInt(match[1], 16);
+    const channel = (component: number) => {
+        const s = component / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * channel((value >> 16) & 255) + 0.7152 * channel((value >> 8) & 255) + 0.0722 * channel(value & 255);
+};
+
+const contrastRatio = (a: string, b: string): number => {
+    const la = hexLuminance(a);
+    const lb = hexLuminance(b);
+    if (la === null || lb === null) return 1;
+    const high = Math.max(la, lb);
+    const low = Math.min(la, lb);
+    return (high + 0.05) / (low + 0.05);
+};
+
+/** Contrast-checked foreground (dark or white) for a solid accent surface. */
+const accentFg = (accent: string): string =>
+    contrastRatio('#ffffff', accent) >= contrastRatio('#09090b', accent) ? '#ffffff' : '#09090b';
+
+/** Use a speaker accent for text when it reads on the surface; otherwise fall back to primary text. */
+const readableAccent = (accent: string, background: string = T.canvas): string =>
+    contrastRatio(accent, background) >= 3 ? accent : T.text;
 
 const GLOBAL_CSS = `
 @keyframes sai-pulse{0%,100%{opacity:.45}50%{opacity:1}}
-@keyframes sai-pop{from{opacity:0;transform:translateY(8px) scale(.98)}to{opacity:1;transform:none}}
+@keyframes sai-pop{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 .sai-pulse{animation:sai-pulse 1.4s ease-in-out infinite}
 .sai-pop{animation:sai-pop .16s ease-out}
 @keyframes sai-breathe{50%{transform:translateY(-2%) scale(1.018)}}
 @keyframes sai-halo{0%,100%{opacity:.55}50%{transform:scale(1.15)}}
 @keyframes sai-ring{from{opacity:1;transform:scale(.78)}to{opacity:0;transform:scale(1.22)}}
 @keyframes sai-shimmer{to{background-position:-200% 0}}
+@keyframes sai-glow{0%,100%{opacity:.65;transform:translate(-50%,-50%) scale(.94)}50%{opacity:1;transform:translate(-50%,-50%) scale(1.06)}}
 @keyframes sai-drawer{from{opacity:0;transform:translateY(18px)}}
 .sai-breathe{animation:sai-breathe 2.8s ease-in-out infinite}
 .sai-halo{animation:sai-halo 2s ease-in-out infinite}
 .sai-ring{animation:sai-ring 1.1s ease-out both}
+.sai-glow{animation:sai-glow 4.5s ease-in-out infinite}
 .sai-drawer{animation:sai-drawer .24s ease-out;bottom:104px;max-height:min(38rem,calc(100dvh - 7.5rem))}
 @media (max-height: 500px){
 .sai-drawer{bottom:8px;max-height:calc(100dvh - 16px)}
@@ -1028,19 +1061,67 @@ const GLOBAL_CSS = `
 }
 .sai-progress{transition:width .4s ease}
 .sai-shimmer{background-image:linear-gradient(105deg,transparent 35%,#ffffff88 50%,transparent 65%);background-size:200% 100%;animation:sai-shimmer 1.65s linear infinite}
-.sai-touch{transition:transform .18s ease,filter .18s ease,background-color .18s ease}
-.sai-touch:hover,.sai-touch:focus-visible{transform:translateY(-2px);filter:brightness(1.18);background-color:#ffffff0d}
+.sai-touch{transition:transform .16s ease,filter .16s ease,background-color .16s ease,border-color .16s ease}
+.sai-touch:hover,.sai-touch:focus-visible{transform:translateY(-1px);filter:brightness(1.12);background-color:rgba(255,255,255,.06)}
 .sai-touch:active{transform:scale(.98)}
-.sai-touch:focus-visible{outline:2px solid #bae6fd;outline-offset:1px}
+.sai-touch:focus-visible,.sai-icon-btn:focus-visible,.sai-prompt-row:focus-visible,.sai-row-btn:focus-visible,.sai-char-chip:focus-visible,.sai-chip:focus-visible,.sai-search-clear:focus-visible,.sai-footer-btn:focus-visible,.sai-copy-btn:focus-visible,.sai-backdrop:focus-visible{outline:2px solid #bae6fd;outline-offset:2px}
+.sai-app button:focus-visible,.sai-app a:focus-visible,.sai-app input:focus-visible{outline:2px solid #bae6fd;outline-offset:2px}
+.sai-app pre:focus-visible{outline:2px solid #bae6fd;outline-offset:-2px}
+.sai-app textarea:focus-visible{outline:none}
+.sai-chip{transition:background-color .15s ease,border-color .15s ease}
+.sai-chip[aria-pressed="false"]:hover{background-color:rgba(255,255,255,.06)!important}
+.sai-sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.sai-icon-btn{transition:background-color .15s ease,color .15s ease,border-color .15s ease}
+.sai-icon-btn:hover{background-color:rgba(255,255,255,.07)!important;color:#f4f4f5!important}
+.sai-newchat{transition:background-color .15s ease,border-color .15s ease}
+.sai-newchat:hover{background-color:var(--sai-newchat-hover,rgba(255,255,255,.07))!important}
+.sai-char-chip{transition:background-color .15s ease,border-color .15s ease,opacity .15s ease}
+.sai-char-chip:hover{background-color:rgba(255,255,255,.06)!important}
+.sai-footer-btn{transition:background-color .15s ease,color .15s ease}
+.sai-footer-btn:hover{background-color:rgba(255,255,255,.06);color:#f4f4f5!important}
+.sai-row{transition:background-color .14s ease}
+.sai-row:hover{background-color:rgba(255,255,255,.045)}
+.sai-row-actions{opacity:0;transition:opacity .14s ease}
+.sai-row:hover .sai-row-actions,.sai-row:focus-within .sai-row-actions,.sai-row-actions[data-visible="true"]{opacity:1}
+.sai-msg-actions{opacity:0;transition:opacity .15s ease}
+.sai-msg:hover .sai-msg-actions,.sai-msg:focus-within .sai-msg-actions{opacity:1}
+.sai-copy-btn{transition:background-color .15s ease,color .15s ease}
+.sai-copy-btn:hover{background-color:rgba(255,255,255,.07);color:#f4f4f5}
+.sai-prompt-row{transition:background-color .14s ease,color .14s ease}
+.sai-prompt-row:hover{background-color:rgba(255,255,255,.045)!important;color:#ffffff!important}
+.sai-composer{transition:border-color .18s ease,box-shadow .18s ease}
+.sai-composer:focus-within{border-color:var(--sai-accent-border,rgba(255,255,255,.24))!important;box-shadow:0 10px 28px rgba(0,0,0,.32),0 0 0 1px var(--sai-accent-glow,rgba(255,255,255,.12))!important}
+.sai-composer textarea{font-size:15px;line-height:23px}
+.sai-composer[data-compact="true"] textarea{font-size:14px;line-height:21px}
+@media (max-width: 899px){.sai-composer textarea,.sai-composer[data-compact="true"] textarea{font-size:16px;line-height:24px}}
+.sai-composer textarea::placeholder{color:#8b8b94;opacity:1}
+.sai-search-input::placeholder{color:#8b8b94;opacity:1}
+.sai-search-input::-webkit-search-cancel-button,.sai-search-input::-webkit-search-decoration{-webkit-appearance:none;appearance:none}
+.sai-composer-dock{position:relative;flex-shrink:0}
+.sai-composer-dock::before{content:"";position:absolute;left:0;right:0;top:-28px;height:28px;pointer-events:none;background:linear-gradient(to top,#0d0d10 0%,rgba(13,13,16,0) 100%)}
+.sai-stop:hover{background-color:rgba(248,113,113,.24)!important}
+@media (hover: none),(pointer: coarse){
+.sai-row-actions,.sai-msg-actions{opacity:1}
+.sai-row-actions{min-width:44px!important}
+.sai-row-actions button{min-width:44px;min-height:44px}
+.sai-msg-actions{height:auto!important;min-height:44px}
+.sai-msg-actions button{min-width:44px;min-height:44px}
+.sai-row{min-height:52px}
+.sai-chip{min-height:36px}
+}
 @media (prefers-reduced-motion: reduce){
-.sai-pulse,.sai-pop,.sai-breathe,.sai-halo,.sai-ring,.sai-drawer,.sai-shimmer{animation:none}
-.sai-progress,.sai-touch{transition:none}
+.sai-pulse,.sai-pop,.sai-breathe,.sai-halo,.sai-ring,.sai-glow,.sai-drawer,.sai-shimmer{animation:none}
+.sai-progress,.sai-touch,.sai-icon-btn,.sai-newchat,.sai-char-chip,.sai-footer-btn,.sai-row,.sai-row-actions,.sai-msg-actions,.sai-copy-btn,.sai-prompt-row,.sai-composer,.sai-chip{transition:none}
 .sai-touch:is(:hover,:focus-visible,:active){transform:none}
 }
-.sai-scroll{scrollbar-width:thin;scrollbar-color:#3f3f46 transparent}
-.sai-md p{margin:0 0 .6em}.sai-md p:last-child{margin-bottom:0}
-.sai-md ul,.sai-md ol{margin:0 0 .6em;padding-left:1.25em}
-.sai-md li{margin:.15em 0}
+.sai-scroll{scrollbar-width:thin;scrollbar-color:#383840 transparent}
+.sai-md p{margin:0 0 .8em}.sai-md p:last-child{margin-bottom:0}
+.sai-md ul,.sai-md ol{margin:0 0 .8em;padding-left:1.35em}
+.sai-md li{margin:.25em 0}
+.sai-md blockquote{margin:0 0 .8em;padding:2px 0 2px 12px;border-left:2px solid #3f3f46;color:#a1a1aa}
+.sai-md hr{border:0;border-top:1px solid rgba(255,255,255,.1);margin:1.25em 0}
+.sai-md a{color:#7dd3fc;text-decoration:underline;text-underline-offset:3px}
+.sai-md a:hover{color:#bae6fd}
 `;
 const GlobalStyle = () => <style>{GLOBAL_CSS}</style>;
 
@@ -1055,7 +1136,7 @@ const companionPresence = (conversation: ReturnType<typeof useConversation>, con
 };
 
 const Presence = ({ label, accent }: { label: string; accent: string }) => (
-    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '3px 8px', borderRadius: 999, background: `${accent}20`, color: T.text, fontSize: 11, fontWeight: 600 }}>
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0, whiteSpace: 'nowrap', padding: '3px 8px', borderRadius: 999, background: `${accent}20`, color: T.text, fontSize: 11, fontWeight: 600 }}>
         <span className={['Working', 'Thinking', 'Delegating', 'Synthesizing'].includes(label) ? 'sai-pulse' : undefined}
             style={{ width: 6, height: 6, background: accent, borderRadius: '50%', boxShadow: `0 0 6px ${accent}` }} />
         {label}
@@ -1074,14 +1155,20 @@ const Icon = ({ path, size = 16 }: { path: string; size?: number }) => (
 );
 const ICON = {
     send: 'M22 2 11 13M22 2l-7 20-4-9-9-4 20-7z',
+    arrowUp: 'M12 19V5M5 12l7-7 7 7',
     close: 'M18 6 6 18M6 6l12 12',
     plus: 'M12 5v14M5 12h14',
+    search: 'M21 21l-4.35-4.35M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z',
+    check: 'M20 6 9 17l-5-5',
     trash: 'M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6',
     gear: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z',
     stop: 'M6 6h12v12H6z',
     copy: 'M9 9h11v11H9zM5 15H4V4h11v1',
     expand: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7',
     paperclip: 'M21 12.5 12.5 21a5.5 5.5 0 0 1-8-8l9-9a3.7 3.7 0 0 1 5.3 5.3l-9 9a1.8 1.8 0 0 1-2.6-2.6l8-8',
+    arrowUpRight: 'M7 17 17 7M7 7h10v10',
+    menu: 'M4 7h16M4 12h16M4 17h16',
+    import: 'M12 3v12M7 10l5 5 5-5M4 21h16',
 };
 
 const StatusPill = ({ status, loading }: { status: Status | null; loading: boolean }) => {
@@ -1095,12 +1182,14 @@ const StatusPill = ({ status, loading }: { status: Status | null; loading: boole
     );
 };
 
-/* ---- Markdown (headings, lists, bold, inline code, fenced code with Copy) ---- */
+/* ---- Markdown (headings, lists, quotes, rules, bold, inline code, fenced code with Copy) ---- */
 
 type Block =
     | { kind: 'p'; text: string }
     | { kind: 'h'; level: number; text: string }
     | { kind: 'ul' | 'ol'; items: string[] }
+    | { kind: 'quote'; text: string }
+    | { kind: 'hr' }
     | { kind: 'code'; lang: string; text: string };
 
 const parseBlocks = (source: string): Block[] => {
@@ -1120,6 +1209,24 @@ const parseBlocks = (source: string): Block[] => {
             index += 1;
             while (index < lines.length && !/^\s*```\s*$/.test(lines[index])) { code.push(lines[index]); index += 1; }
             blocks.push({ kind: 'code', lang: fence[1], text: code.join('\n') });
+            continue;
+        }
+        if (/^\s*(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(line)) {
+            flush();
+            blocks.push({ kind: 'hr' });
+            continue;
+        }
+        const quote = /^\s*>\s?(.*)$/.exec(line);
+        if (quote) {
+            flush();
+            const quoted: string[] = [quote[1]];
+            while (index + 1 < lines.length) {
+                const next = /^\s*>\s?(.*)$/.exec(lines[index + 1]);
+                if (!next) break;
+                quoted.push(next[1]);
+                index += 1;
+            }
+            blocks.push({ kind: 'quote', text: quoted.join(' ').trim() });
             continue;
         }
         const heading = /^(#{1,4})\s+(.*)$/.exec(line);
@@ -1146,45 +1253,50 @@ const INLINE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*(?!\s)[^*\n]+(?<!\s)\*|\[[^\]\n]+\]
 const renderInline = (text: string): ReactNode[] =>
     text.split(INLINE).map((part, index) => {
         if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
-            return <code key={index} style={{ background: T.raised, borderRadius: 5, padding: '1px 5px', fontSize: '0.88em', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>{part.slice(1, -1)}</code>;
+            return <code key={index} style={{ background: T.raised, borderRadius: 5, padding: '2px 5px', fontSize: '0.88em', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>{part.slice(1, -1)}</code>;
         }
         if (part.startsWith('**') && part.endsWith('**') && part.length > 4) return <strong key={index}>{part.slice(2, -2)}</strong>;
         if (index % 2 === 1 && part.startsWith('*')) return <em key={index}>{part.slice(1, -1)}</em>;
         const link = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(part);
-        if (link) return <a key={index} href={link[2]} target="_blank" rel="noopener noreferrer" style={{ color: '#7dd3fc' }}>{link[1]}</a>;
+        if (link) return <a key={index} href={link[2]} target="_blank" rel="noopener noreferrer">{link[1]}</a>;
         return part;
     });
 
 const CodeBlock = ({ lang, text }: { lang: string; text: string }) => {
     const [copied, setCopied] = useState(false);
+    const timer = useRef<number | undefined>(undefined);
+    useEffect(() => () => window.clearTimeout(timer.current), []);
     const copy = async () => {
         try {
             await navigator.clipboard.writeText(text);
             setCopied(true);
-            window.setTimeout(() => setCopied(false), 1500);
+            window.clearTimeout(timer.current);
+            timer.current = window.setTimeout(() => setCopied(false), 1500);
         } catch { /* clipboard unavailable */ }
     };
     return (
-        <div style={{ margin: '0 0 .6em', border: `1px solid ${T.borderHi}`, borderRadius: 10, overflow: 'hidden', background: T.bg }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '4px 8px 4px 10px', background: T.card, fontSize: 11, color: T.muted }}>
+        <div style={{ margin: '14px 0', border: `1px solid ${T.borderHi}`, borderRadius: 12, overflow: 'hidden', background: T.bg }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', height: 36, padding: '0 12px', boxSizing: 'border-box', background: T.card, fontSize: 11, color: T.muted }}>
                 <span>{lang || 'code'}</span>
-                <button type="button" onClick={() => void copy()} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, background: 'transparent', border: 0, color: copied ? T.ok : T.muted, cursor: 'pointer', fontSize: 11 }}>
-                    <Icon path={ICON.copy} size={12} /> {copied ? 'Copied' : 'Copy'}
+                <button type="button" className="sai-copy-btn" onClick={() => void copy()} aria-label={copied ? 'Copied code' : 'Copy code'} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, height: 28, padding: '0 6px', background: 'transparent', border: 0, borderRadius: 7, color: copied ? T.ok : T.muted, cursor: 'pointer', fontSize: 11, fontWeight: 500 }}>
+                    <Icon path={copied ? ICON.check : ICON.copy} size={13} /> {copied ? 'Copied' : 'Copy'}
                 </button>
             </div>
-            <pre className="sai-scroll" style={{ margin: 0, padding: '8px 10px', overflowX: 'auto', fontSize: 12.5, lineHeight: 1.5, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', color: T.text }}>{text}</pre>
+            <pre className="sai-scroll" tabIndex={0} role="region" aria-label={`${lang || 'Code'} snippet`} style={{ margin: 0, padding: 14, overflowX: 'auto', fontSize: 13, lineHeight: '21px', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', color: T.text }}>{text}</pre>
         </div>
     );
 };
 
-const Markdown = ({ text }: { text: string }) => {
+const Markdown = ({ text, compact = false }: { text: string; compact?: boolean }) => {
     const blocks = useMemo(() => parseBlocks(text), [text]);
     return (
-        <div className="sai-md" style={{ fontSize: 14, lineHeight: 1.55, color: T.text, overflowWrap: 'anywhere' }}>
+        <div className="sai-md" style={{ fontSize: compact ? 14 : 15, lineHeight: compact ? '22px' : '25px', color: T.text, overflowWrap: 'anywhere', minWidth: 0 }}>
             {blocks.map((block, index) => {
                 if (block.kind === 'code') return <CodeBlock key={index} lang={block.lang} text={block.text} />;
+                if (block.kind === 'hr') return <hr key={index} />;
+                if (block.kind === 'quote') return <blockquote key={index}>{renderInline(block.text)}</blockquote>;
                 if (block.kind === 'h') {
-                    return <div key={index} style={{ fontWeight: 600, fontSize: block.level <= 1 ? 17 : block.level === 2 ? 15.5 : 14.5, margin: '.4em 0 .35em' }}>{renderInline(block.text)}</div>;
+                    return <div key={index} role="heading" aria-level={Math.min(block.level + 2, 6)} style={{ fontWeight: 600, fontSize: block.level <= 1 ? 17 : block.level === 2 ? 15.5 : 14.5, margin: '.4em 0 .35em' }}>{renderInline(block.text)}</div>;
                 }
                 if (block.kind === 'p') return <p key={index}>{renderInline(block.text)}</p>;
                 const items = block.items.map((item, i) => <li key={i}>{renderInline(item)}</li>);
@@ -1305,10 +1417,63 @@ type TranscriptProps = {
     onOpenThread?: (threadId: string) => void;
 };
 
+const CopyButton = ({ text, compact = false }: { text: string; compact?: boolean }) => {
+    const [copied, setCopied] = useState(false);
+    const timer = useRef<number | undefined>(undefined);
+    useEffect(() => () => window.clearTimeout(timer.current), []);
+    const copy = async () => {
+        try {
+            await navigator.clipboard.writeText(text);
+            setCopied(true);
+            window.clearTimeout(timer.current);
+            timer.current = window.setTimeout(() => setCopied(false), 1500);
+        } catch { /* clipboard unavailable */ }
+    };
+    return (
+        <button
+            type="button"
+            className="sai-copy-btn"
+            onClick={() => void copy()}
+            aria-label={copied ? 'Copied' : 'Copy message'}
+            title="Copy"
+            style={{
+                display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5, height: compact ? 24 : 28,
+                width: copied ? 'auto' : compact ? 24 : 28, padding: copied ? '0 8px' : 0, flexShrink: 0,
+                background: 'transparent', border: 0, borderRadius: 7, color: copied ? T.ok : T.muted, cursor: 'pointer', fontSize: 11, fontWeight: 600,
+            }}
+        >
+            <Icon path={copied ? ICON.check : ICON.copy} size={15} />
+            {copied ? <span aria-live="polite">Copied</span> : null}
+        </button>
+    );
+};
+
 const Transcript = ({ agent, lookup, messages, stream, activity, phase, compact = false, delegations = [], onOpenThread }: TranscriptProps) => {
+    const narrow = useNarrow();
     const endRef = useRef<HTMLDivElement | null>(null);
+    const stickRef = useRef(true);
+    const threadKey = messages[0]?.thread_id ?? '';
+    const lastThreadRef = useRef(threadKey);
     useEffect(() => {
-        const viewport = endRef.current?.closest('.sai-scroll');
+        if (lastThreadRef.current === threadKey) return;
+        lastThreadRef.current = threadKey;
+        stickRef.current = true;
+    }, [threadKey]);
+    // Follow the stream only while the reader is already near the bottom.
+    useEffect(() => {
+        const viewport = endRef.current?.closest('.sai-scroll') as HTMLElement | null;
+        if (!viewport) return undefined;
+        const update = () => {
+            stickRef.current = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 80;
+        };
+        viewport.addEventListener('scroll', update, { passive: true });
+        return () => viewport.removeEventListener('scroll', update);
+    }, []);
+    useEffect(() => {
+        // The reader's own new message always brings the view back to the bottom.
+        if (messages[messages.length - 1]?.role === 'user') stickRef.current = true;
+        if (!stickRef.current) return;
+        const viewport = endRef.current?.closest('.sai-scroll') as HTMLElement | null;
         if (viewport) viewport.scrollTop = viewport.scrollHeight;
     }, [messages.length, stream, phase, activity, delegations.length]);
     const busy = phase === 'running' || phase === 'sending';
@@ -1336,16 +1501,31 @@ const Transcript = ({ agent, lookup, messages, stream, activity, phase, compact 
             else afterMessage.set(anchor, [item]);
         }
     }
+    const faceSize = compact ? (narrow ? 24 : 26) : (narrow ? 24 : 28);
+    const faceGap = compact ? 8 : narrow ? 8 : 12;
+    const actionStrip = compact ? 24 : 28;
     return (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: compact ? 10 : 14 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: compact ? 12 : 24, minWidth: 0 }}>
             <DelegationCards items={beforeMessages} lookup={lookup} onOpen={onOpenThread} compact={compact} />
             {messages.map((message, index) => {
                 const anchored = afterMessage.get(index) ?? [];
                 if (message.role === 'user') {
                     return (
                         <Fragment key={message.id}>
-                            <div className="sai-pop" style={{ alignSelf: 'flex-end', maxWidth: '86%', background: `linear-gradient(115deg, ${agent.accentColor}22, transparent), ${T.raised}`, border: `1px solid ${agent.accentColor}30`, borderRadius: '14px 14px 4px 14px', padding: '8px 12px', opacity: message.local ? 0.7 : 1 }}>
-                                <div style={{ fontSize: 14, lineHeight: 1.5, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', color: T.text }}>{message.content}</div>
+                            <div
+                                className="sai-msg sai-pop"
+                                style={{ alignSelf: 'flex-end', display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 2, maxWidth: compact ? '90%' : narrow ? '92%' : 'min(82%, 600px)', minWidth: 0 }}
+                            >
+                                <div style={{
+                                    maxWidth: '100%', background: `linear-gradient(0deg, ${agent.accentColor}0d, ${agent.accentColor}0d), ${T.raised}`,
+                                    border: `1px solid ${T.hairline}`, borderRadius: '16px 16px 5px 16px', padding: compact ? '8px 12px' : '11px 16px',
+                                    opacity: message.local ? 0.7 : 1, boxSizing: 'border-box',
+                                }}>
+                                    <div style={{ fontSize: compact ? 14 : 15, lineHeight: compact ? '22px' : '24px', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', color: T.text }}>{message.content}</div>
+                                </div>
+                                <div className="sai-msg-actions" style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', minHeight: actionStrip, width: '100%' }}>
+                                    <CopyButton text={message.content} compact={compact} />
+                                </div>
                             </div>
                             <DelegationCards items={anchored} lookup={lookup} onOpen={onOpenThread} compact={compact} />
                         </Fragment>
@@ -1354,11 +1534,16 @@ const Transcript = ({ agent, lookup, messages, stream, activity, phase, compact 
                 const speaker = message.agent_id ? lookup(message.agent_id) : agent;
                 return (
                     <Fragment key={message.id}>
-                        <div className="sai-pop" style={{ display: 'flex', gap: 11, alignItems: 'flex-start', padding: '6px 0' }}>
-                            <AgentFace agent={speaker} size={compact ? 26 : 30} />
-                            <div style={{ minWidth: 0, flex: 1 }}>
-                                <div style={{ fontSize: 11, color: speaker.accentColor, fontWeight: 600, marginBottom: 2 }}>{speaker.displayName}</div>
-                                <Markdown text={message.content} />
+                        <div className="sai-msg sai-pop" style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+                            <div style={{ display: 'flex', gap: faceGap, alignItems: 'flex-start', minWidth: 0 }}>
+                                <AgentFace agent={speaker} size={faceSize} />
+                                <div style={{ minWidth: 0, flex: 1 }}>
+                                    <div style={{ fontSize: compact ? 11.5 : 12, lineHeight: '16px', color: readableAccent(speaker.accentColor), fontWeight: 600, marginBottom: compact ? 2 : 4 }}>{speaker.displayName}</div>
+                                    <Markdown text={message.content} compact={compact} />
+                                </div>
+                            </div>
+                            <div className="sai-msg-actions" style={{ display: 'flex', alignItems: 'center', minHeight: actionStrip, marginLeft: compact ? 32 : narrow ? 32 : 40 }}>
+                                <CopyButton text={message.content} compact={compact} />
                             </div>
                         </div>
                         <DelegationCards items={anchored} lookup={lookup} onOpen={onOpenThread} compact={compact} />
@@ -1367,13 +1552,13 @@ const Transcript = ({ agent, lookup, messages, stream, activity, phase, compact 
             })}
             <DelegationCards items={trailingDelegations} lookup={lookup} onOpen={onOpenThread} compact={compact} />
             {busy ? (
-                <div className="sai-pop" style={{ display: 'flex', gap: 12, alignItems: 'flex-start', padding: 12, background: `${agent.accentColor}0d`, borderRadius: '4px 16px 16px', border: `1px solid ${agent.accentColor}22` }}>
-                    <AgentAvatar agent={agent} state={activity || stream ? 'working' : 'thinking'} size={compact ? 36 : 48} />
+                <div className="sai-pop" style={{ display: 'flex', gap: faceGap, alignItems: 'flex-start', minWidth: 0 }}>
+                    <AgentAvatar agent={agent} state={activity || stream ? 'working' : 'thinking'} size={compact ? 28 : 32} />
                     <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ fontSize: 11, color: agent.accentColor, fontWeight: 600, marginBottom: 2 }}>{agent.displayName}</div>
-                        {stream ? <Markdown text={stream} /> : null}
-                        <div className="sai-pulse" style={{ fontSize: 12, color: T.muted, marginTop: stream ? 6 : 0 }}>{activity ?? (stream ? 'Writing…' : 'Thinking…')}</div>
-                        {runningLink ? <a href={threadHref(runningLink)} style={{ fontSize: 12, color: '#7dd3fc', textDecoration: 'none' }}>Open delegated thread →</a> : null}
+                        <div style={{ fontSize: compact ? 11.5 : 12, lineHeight: '16px', color: readableAccent(agent.accentColor), fontWeight: 600, marginBottom: 4 }}>{agent.displayName}</div>
+                        {stream ? <Markdown text={stream} compact={compact} /> : null}
+                        <div className="sai-pulse" role="status" aria-live="polite" style={{ fontSize: 12, lineHeight: '18px', color: T.muted, marginTop: stream ? 6 : 0 }}>{activity ?? (stream ? 'Writing…' : 'Thinking…')}</div>
+                        {runningLink ? <a href={threadHref(runningLink)} style={{ fontSize: 12, color: '#7dd3fc', textDecoration: 'underline', textUnderlineOffset: 3 }}>Open delegated thread →</a> : null}
                     </div>
                 </div>
             ) : null}
@@ -1402,63 +1587,119 @@ type ComposerProps = {
 const Composer = ({ value, onChange, onSend, onCancel, phase, accent, placeholder, flags, onFlags, compact = false }: ComposerProps) => {
     const busy = phase === 'running' || phase === 'sending';
     const disabled = phase === 'loading';
-    const flagButton = (key: keyof ContextFlags, label: string) => (
-        <button
-            key={key}
-            type="button"
-            aria-pressed={flags?.[key] === true}
-            onClick={() => flags && onFlags?.({ ...flags, [key]: !flags[key] })}
+    const areaRef = useRef<HTMLTextAreaElement | null>(null);
+    const helpId = useId();
+    // Grow with the controlled value (including after send / reset), capped for long drafts.
+    useEffect(() => {
+        const area = areaRef.current;
+        if (!area) return;
+        const max = compact ? 100 : Math.min(200, Math.max(96, window.innerHeight * 0.3));
+        area.style.height = 'auto';
+        const next = Math.min(area.scrollHeight, max);
+        area.style.height = `${Math.max(34, next)}px`;
+        area.style.overflowY = area.scrollHeight > Math.max(34, next) + 1 ? 'auto' : 'hidden';
+    }, [value, compact]);
+    const sendDisabled = disabled || value.trim().length === 0;
+    const fg = accentFg(accent);
+    const sendSize = compact ? 32 : 36;
+    const flagButton = (key: keyof ContextFlags, label: string) => {
+        const on = flags?.[key] === true;
+        return (
+            <button
+                key={key}
+                type="button"
+                className="sai-chip"
+                aria-pressed={on}
+                onClick={() => flags && onFlags?.({ ...flags, [key]: !flags[key] })}
+                style={{
+                    display: 'inline-flex', alignItems: 'center', gap: 4, height: 28, padding: '0 10px', borderRadius: 999,
+                    fontSize: 12, lineHeight: '18px', fontWeight: 500, cursor: 'pointer', whiteSpace: 'nowrap',
+                    border: `1px solid ${on ? `${accent}40` : T.hairlineHi}`,
+                    background: on ? `${accent}18` : 'transparent',
+                    color: on ? T.text : T.muted,
+                }}
+            >
+                {on ? <Icon path={ICON.check} size={11} /> : null}
+                {label}
+            </button>
+        );
+    };
+    return (
+        <div
+            className="sai-composer"
+            data-compact={compact ? 'true' : undefined}
             style={{
-                display: 'inline-flex', alignItems: 'center', gap: 4, padding: '3px 9px', borderRadius: 999, fontSize: 12, cursor: 'pointer',
-                border: `1px solid ${flags?.[key] ? accent : T.borderHi}`, background: flags?.[key] ? `${accent}26` : 'transparent', color: flags?.[key] ? T.text : T.muted,
+                display: 'flex', flexDirection: 'column', background: T.card, border: `1px solid ${T.borderHi}`,
+                borderRadius: compact ? 14 : 20, padding: compact ? 10 : '14px 14px 10px', boxSizing: 'border-box',
+                boxShadow: compact ? '0 8px 22px rgba(0,0,0,.28)' : '0 10px 28px rgba(0,0,0,.32)',
+                ...cssVars({ '--sai-accent-border': `${accent}80`, '--sai-accent-glow': `${accent}22` }),
             }}
         >
-            {label}
-        </button>
-    );
-    return (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {flags && onFlags ? (
-                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: T.dim }}><Icon path={ICON.paperclip} size={12} /> Context</span>
-                    {flagButton('tickets', 'Tickets')}
-                    {flagButton('kb', 'KB')}
-                    {flagButton('contacts', 'Contacts')}
+            <textarea
+                ref={areaRef}
+                value={value}
+                disabled={disabled}
+                rows={1}
+                maxLength={16000}
+                placeholder={placeholder}
+                aria-label="Message"
+                aria-describedby={helpId}
+                onChange={event => onChange(event.target.value)}
+                onKeyDown={event => {
+                    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                        event.preventDefault();
+                        if (!busy && value.trim().length > 0) onSend();
+                    }
+                }}
+                className="sai-scroll"
+                style={{
+                    width: '100%', boxSizing: 'border-box', background: 'transparent', color: T.text, border: 0, outline: 'none',
+                    resize: 'none', padding: 0, margin: 0, fontFamily: 'inherit', minHeight: 34,
+                    maxHeight: compact ? 100 : 'min(200px, 30dvh)', overflowY: 'hidden', display: 'block',
+                }}
+            />
+            <span id={helpId} className="sai-sr-only">Press Enter to send, Shift+Enter for a new line.</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 10, minWidth: 0 }}>
+                {flags && onFlags ? (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                        {flagButton('tickets', 'Tickets')}
+                        {flagButton('kb', 'KB')}
+                        {flagButton('contacts', 'Contacts')}
+                    </div>
+                ) : null}
+                <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', flexShrink: 0 }}>
+                    {busy ? (
+                        <button
+                            type="button"
+                            className="sai-stop sai-icon-btn"
+                            onClick={onCancel}
+                            aria-label="Stop"
+                            title="Stop generating"
+                            style={{
+                                width: sendSize, height: sendSize, padding: 0, display: 'grid', placeItems: 'center', borderRadius: '50%', cursor: 'pointer',
+                                background: 'rgba(248,113,113,.16)', border: '1px solid rgba(248,113,113,.42)', color: '#fca5a5',
+                            }}
+                        >
+                            <svg width={14} height={14} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
+                        </button>
+                    ) : (
+                        <button
+                            type="button"
+                            onClick={onSend}
+                            disabled={sendDisabled}
+                            aria-label="Send"
+                            title="Send"
+                            style={{
+                                width: sendSize, height: sendSize, padding: 0, display: 'grid', placeItems: 'center', borderRadius: '50%', border: 0,
+                                cursor: sendDisabled ? 'not-allowed' : 'pointer',
+                                background: sendDisabled ? T.raised : accent, color: sendDisabled ? T.muted : fg,
+                                transition: 'background-color .15s ease, color .15s ease, opacity .15s ease', opacity: sendDisabled ? 0.8 : 1,
+                            }}
+                        >
+                            <Icon path={ICON.arrowUp} size={18} />
+                        </button>
+                    )}
                 </div>
-            ) : null}
-            <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
-                <textarea
-                    value={value}
-                    disabled={disabled}
-                    rows={compact ? 2 : 3}
-                    maxLength={16000}
-                    placeholder={placeholder}
-                    aria-label="Message"
-                    onChange={event => onChange(event.target.value)}
-                    onKeyDown={event => {
-                        if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                            event.preventDefault();
-                            if (!busy && value.trim().length > 0) onSend();
-                        }
-                    }}
-                    style={{ ...inputStyle, resize: 'none', flex: 1, minWidth: 0 }}
-                />
-                {busy ? (
-                    <button type="button" className="app-danger-button app-touch-target" onClick={onCancel} aria-label="Stop" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                        <Icon path={ICON.stop} size={14} /> {compact ? null : 'Stop'}
-                    </button>
-                ) : (
-                    <button
-                        type="button"
-                        className="app-primary-button app-touch-target"
-                        disabled={disabled || value.trim().length === 0}
-                        onClick={onSend}
-                        aria-label="Send"
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
-                    >
-                        <Icon path={ICON.send} size={14} /> {compact ? null : 'Send'}
-                    </button>
-                )}
             </div>
         </div>
     );
@@ -1471,20 +1712,47 @@ const ErrorBanner = ({ code, onClose }: { code: string; onClose: () => void }) =
     </div>
 );
 
-const PromptChips = ({ agent, onPick, compact = false }: { agent: AgentInfo; onPick: (prompt: string) => void; compact?: boolean }) => (
-    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-        {agent.suggestedPrompts.slice(0, compact ? 2 : 3).map(prompt => (
-            <button
-                key={prompt} className="sai-touch"
-                type="button"
-                onClick={() => onPick(prompt)}
-                style={{ flex: compact ? '1 1 100%' : '1 1 155px', display: 'flex', justifyContent: 'space-between', gap: 8, overflowWrap: 'anywhere', textAlign: 'left', padding: compact ? 10 : 14, borderRadius: 13, border: `1px solid ${agent.accentColor}44`, background: `linear-gradient(145deg, ${agent.accentColor}14, transparent), ${T.card}`, color: T.text, fontSize: 12.5, cursor: 'pointer', lineHeight: 1.35 }}
-            >
-                {prompt}<span aria-hidden="true" style={{ color: agent.accentColor }}>↗</span>
-            </button>
-        ))}
-    </div>
-);
+const PromptChips = ({ agent, onPick, compact = false }: { agent: AgentInfo; onPick: (prompt: string) => void; compact?: boolean }) => {
+    const prompts = agent.suggestedPrompts.slice(0, compact ? 2 : 3);
+    if (prompts.length === 0) return null;
+    if (compact) {
+        return (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {prompts.map(prompt => (
+                    <button
+                        key={prompt} className="sai-touch"
+                        type="button"
+                        onClick={() => onPick(prompt)}
+                        style={{ flex: '1 1 100%', display: 'flex', justifyContent: 'space-between', gap: 8, overflowWrap: 'anywhere', textAlign: 'left', padding: 10, borderRadius: 13, border: `1px solid ${agent.accentColor}44`, background: `linear-gradient(145deg, ${agent.accentColor}14, transparent), ${T.card}`, color: T.text, fontSize: 12.5, cursor: 'pointer', lineHeight: 1.35 }}
+                    >
+                        {prompt}<span aria-hidden="true" style={{ color: agent.accentColor }}>↗</span>
+                    </button>
+                ))}
+            </div>
+        );
+    }
+    return (
+        <div style={{ display: 'flex', flexDirection: 'column', width: '100%', borderBottom: `1px solid ${T.hairline}`, minWidth: 0 }}>
+            {prompts.map(prompt => (
+                <button
+                    key={prompt}
+                    type="button"
+                    className="sai-prompt-row"
+                    onClick={() => onPick(prompt)}
+                    style={{
+                        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, width: '100%', minHeight: 50,
+                        padding: '10px 12px', boxSizing: 'border-box', background: 'transparent', border: 0, borderTop: `1px solid ${T.hairline}`,
+                        borderRadius: 8, color: T.muted, fontSize: 14, lineHeight: '21px', fontWeight: 400, textAlign: 'left',
+                        cursor: 'pointer', overflowWrap: 'anywhere',
+                    }}
+                >
+                    <span style={{ minWidth: 0 }}>{prompt}</span>
+                    <span aria-hidden="true" style={{ flexShrink: 0, display: 'inline-flex', color: 'currentColor' }}><Icon path={ICON.arrowUpRight} size={15} /></span>
+                </button>
+            ))}
+        </div>
+    );
+};
 
 /* -------------------------------------------------------------------------- */
 /* overlays — global floating companion                                       */
@@ -1531,6 +1799,7 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
     const conversation = useConversation(base, undefined, id => lookup(id).displayName);
     const { open: openThread, reset, thread } = conversation;
     const loadedFor = useRef<AgentId | null>(null);
+    const launcherRef = useRef<HTMLButtonElement | null>(null);
     const pageContext = useMemo(() => parsePageContext(currentPath), [currentPath]);
     const configured = status ? status.mode !== 'unconfigured' : null;
     const { avatarState, presence } = companionPresence(conversation, configured);
@@ -1585,8 +1854,14 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
             <GlobalStyle />
             {open ? (
                 <section
-                    className="sai-drawer"
+                    className="sai-drawer sai-app"
                     aria-label="Sidecar AI"
+                    onKeyDown={event => {
+                        if (event.key !== 'Escape' || event.defaultPrevented) return;
+                        event.stopPropagation();
+                        setOpen(false);
+                        launcherRef.current?.focus();
+                    }}
                     style={{
                         position: 'fixed', right: 16, zIndex: 70, width: 'min(26rem, calc(100vw - 2rem))',
                         height: '38rem', minHeight: 0, boxSizing: 'border-box',
@@ -1600,18 +1875,19 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
                             <div style={{ fontWeight: 600, fontSize: 15, display: 'flex', alignItems: 'center', gap: 5, overflowWrap: 'anywhere' }}>{agent.displayName} <ModelBadge model={agent.model} /></div>
                             <div style={{ fontSize: 11.5, color: T.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{agent.role}</div>
                         </div>
-                        <button type="button" onClick={newChat} aria-label="New chat" title="New chat" style={{ background: 'transparent', border: 0, color: T.muted, cursor: 'pointer', padding: 4 }}><Icon path={ICON.plus} /></button>
-                        <button type="button" onClick={toggle} aria-label="Close" title="Close" style={{ background: 'transparent', border: 0, color: T.muted, cursor: 'pointer', padding: 4 }}><Icon path={ICON.close} /></button>
+                        <button type="button" className="sai-icon-btn" onClick={newChat} aria-label="New chat" title="New chat" style={{ width: 32, height: 32, flexShrink: 0, display: 'grid', placeItems: 'center', background: 'transparent', border: 0, borderRadius: 8, color: T.muted, cursor: 'pointer', padding: 0 }}><Icon path={ICON.plus} /></button>
+                        <button type="button" className="sai-icon-btn" onClick={toggle} aria-label="Close" title="Close" style={{ width: 32, height: 32, flexShrink: 0, display: 'grid', placeItems: 'center', background: 'transparent', border: 0, borderRadius: 8, color: T.muted, cursor: 'pointer', padding: 0 }}><Icon path={ICON.close} /></button>
                     </header>
 
                     {roster.length > 1 && (
-                        <div className="sai-scroll" role="tablist" aria-label="Characters" style={{ display: 'flex', flexShrink: 0, minWidth: 0, gap: 6, padding: '7px 12px', overflowX: 'auto' }}>
+                        <div className="sai-scroll" role="group" aria-label="Characters" style={{ display: 'flex', flexShrink: 0, minWidth: 0, gap: 6, padding: '7px 12px', overflowX: 'auto' }}>
                             {roster.map(item => (
                                 <button
                                     key={item.id}
                                     type="button"
-                                    role="tab" className="sai-touch"
-                                    aria-selected={item.id === agentId}
+                                    className="sai-touch"
+                                    aria-pressed={item.id === agentId}
+                                    aria-label={item.displayName}
                                     title={item.displayName}
                                     onClick={() => choose(item.id)}
                                     style={{
@@ -1676,6 +1952,7 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
             ) : null}
 
             <button
+                ref={launcherRef}
                 type="button"
                 onClick={toggle}
                 aria-label={open ? 'Close Sidecar AI' : `Open Sidecar AI with ${agent.displayName}`}
@@ -2689,6 +2966,27 @@ const SettingsModal = ({ base, config, status, onClose, onSaved, onRefresh, onAg
     );
 };
 
+const MAX_TREE_DEPTH = 4; // deepest indent level; deeper branches keep rendering at this indent
+const THREAD_GROUPS = ['Today', 'Yesterday', 'Last 7 Days', 'Older'] as const;
+type ThreadGroupLabel = (typeof THREAD_GROUPS)[number];
+const startOfLocalDaysAgo = (days: number, now: number = Date.now()): number => {
+    const date = new Date(now);
+    date.setHours(0, 0, 0, 0);
+    date.setDate(date.getDate() - days);
+    return date.getTime();
+};
+const threadGroupOf = (updatedAt: string, now: number = Date.now()): ThreadGroupLabel => {
+    const time = Date.parse(updatedAt);
+    if (!Number.isFinite(time)) return 'Older';
+    const day = new Date(time);
+    day.setHours(0, 0, 0, 0);
+    const value = day.getTime();
+    if (value >= startOfLocalDaysAgo(0, now)) return 'Today';
+    if (value === startOfLocalDaysAgo(1, now)) return 'Yesterday';
+    if (value >= startOfLocalDaysAgo(6, now)) return 'Last 7 Days';
+    return 'Older';
+};
+
 export const AiWorkspace = ({ apiBase }: PageProps) => {
     const base = safeBase(apiBase);
     const narrow = useNarrow();
@@ -2705,6 +3003,13 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
     const [config, setConfig] = useState<ConfigView | null>(null);
     const [settingsOpen, setSettingsOpen] = useState(false);
     const [importing, setImporting] = useState(false);
+    const [search, setSearch] = useState('');
+    const [drawerOpen, setDrawerOpen] = useState(false);
+    const searchRef = useRef<HTMLInputElement | null>(null);
+    const drawerRef = useRef<HTMLElement | null>(null);
+    const drawerTrigger = useRef<HTMLButtonElement | null>(null);
+    const settingsOpenRef = useRef(false);
+    settingsOpenRef.current = settingsOpen;
     const { status, loading, refresh } = useStatus(base);
 
     const loadThreads = useCallback(async (): Promise<Thread[]> => {
@@ -2751,6 +3056,43 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
     const threadId = thread?.id ?? null;
     useEffect(() => { if (threadId) void loadThreads(); }, [threadId, loadThreads]);
 
+    // The narrow layout opens the thread rail as a focus-trapped drawer.
+    useEffect(() => { if (!narrow) setDrawerOpen(false); }, [narrow]);
+    useEffect(() => {
+        if (!narrow || !drawerOpen) return undefined;
+        const drawer = drawerRef.current;
+        const focusables = () => drawer
+            ? Array.from(drawer.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), a[href], textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')).filter(element => element.offsetParent !== null)
+            : [];
+        focusables()[0]?.focus();
+        const onKey = (event: KeyboardEvent) => {
+            // Yield to inner handlers (search clear) and to the settings modal stacked above the drawer.
+            if (event.defaultPrevented || settingsOpenRef.current) return;
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                setDrawerOpen(false);
+                return;
+            }
+            if (event.key !== 'Tab') return;
+            const list = focusables();
+            if (list.length === 0) return;
+            const head = list[0];
+            const tail = list[list.length - 1];
+            const active = document.activeElement;
+            if (event.shiftKey) {
+                if (active === head || !drawer?.contains(active)) { event.preventDefault(); tail.focus(); }
+            } else if (active === tail || !drawer?.contains(active)) {
+                event.preventDefault();
+                head.focus();
+            }
+        };
+        document.addEventListener('keydown', onKey);
+        return () => {
+            document.removeEventListener('keydown', onKey);
+            drawerTrigger.current?.focus();
+        };
+    }, [narrow, drawerOpen]);
+
     const configured = status ? status.mode !== 'unconfigured' : null;
     const { avatarState, presence } = companionPresence(conversation, configured);
     const busy = conversation.phase === 'running' || conversation.phase === 'sending';
@@ -2759,12 +3101,14 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
         setChosenId(next);
         store.set(AGENT_KEY, next);
         if (thread && thread.agent_id !== next) reset();
+        if (narrow) setDrawerOpen(false);
     };
 
     const newThread = () => {
         reset();
         setDraft('');
         setConfirmDelete(null);
+        setDrawerOpen(false);
     };
 
     const pickThread = (item: Thread) => {
@@ -2772,13 +3116,20 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
         setNotice(null);
         setChosenId(item.agent_id);
         if (roster.some(entry => entry.id === item.agent_id)) store.set(AGENT_KEY, item.agent_id);
+        setDrawerOpen(false);
         void openThread(item.id);
+    };
+
+    const clearSearch = () => {
+        setSearch('');
+        searchRef.current?.focus();
     };
 
     /** Opens a thread by id (a delegation card's "Open thread →", or "← Back to parent"), keeping the character in step. */
     const openById = (id: string) => {
         setConfirmDelete(null);
         setNotice(null);
+        setDrawerOpen(false);
         void (async () => {
             const known = threads.find(item => item.id === id);
             if (known) setChosenId(known.agent_id);
@@ -2806,8 +3157,60 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
             }
         }
         for (const list of kids.values()) list.sort((a, b) => a.created_at.localeCompare(b.created_at));
+        // Parent cycles (A→B→A) have no root; surface them instead of dropping the threads.
+        const reached = new Set<string>();
+        const mark = (id: string) => {
+            if (reached.has(id)) return;
+            reached.add(id);
+            for (const kid of kids.get(id) ?? []) mark(kid.id);
+        };
+        for (const entry of top) mark(entry.thread.id);
+        for (const item of threads) {
+            if (reached.has(item.id)) continue;
+            top.push({ thread: item, orphan: true });
+            mark(item.id);
+        }
         return { top, kids };
     }, [threads]);
+
+    // Instant search: keep matching branches and their ancestors, preserving the selected conversation.
+    const visibleTree = useMemo(() => {
+        const needle = search.trim().toLowerCase();
+        if (!needle) return tree;
+        const matches = (item: Thread): boolean =>
+            item.title.toLowerCase().includes(needle) || lookup(item.agent_id).displayName.toLowerCase().includes(needle);
+        const kids = new Map<string, Thread[]>();
+        const seen = new Set<string>();
+        const filterBranch = (item: Thread, depth: number): boolean => {
+            if (seen.has(item.id)) return false;
+            seen.add(item.id);
+            const descendants = tree.kids.get(item.id) ?? [];
+            const kept = descendants.filter(kid => filterBranch(kid, depth + 1));
+            if (kept.length > 0) kids.set(item.id, kept);
+            return matches(item) || kept.length > 0;
+        };
+        const top = tree.top.filter(entry => filterBranch(entry.thread, 0));
+        return { top, kids };
+    }, [tree, search, lookup]);
+
+    const groupedTop = useMemo(() => {
+        const sorted = [...visibleTree.top].sort((a, b) => {
+            const ta = Date.parse(a.thread.updated_at);
+            const tb = Date.parse(b.thread.updated_at);
+            return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+        });
+        const buckets = new Map<ThreadGroupLabel, Array<{ thread: Thread; orphan: boolean }>>();
+        for (const entry of sorted) {
+            const label = threadGroupOf(entry.thread.updated_at);
+            const bucket = buckets.get(label);
+            if (bucket) bucket.push(entry);
+            else buckets.set(label, [entry]);
+        }
+        return THREAD_GROUPS.flatMap(label => {
+            const entries = buckets.get(label);
+            return entries && entries.length > 0 ? [{ label, entries }] : [];
+        });
+    }, [visibleTree]);
 
     const removeThread = async (item: Thread) => {
         if (confirmDelete !== item.id) {
@@ -2836,47 +3239,67 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
         const active = item.id === thread?.id;
         const specialist = lookup(item.agent_id);
         const badge = delegationBadge(item.delegation_status, item.delegation_progress);
+        const confirming = confirmDelete === item.id;
         return (
             <li
                 key={item.id}
-                data-thread-depth={depth} className="sai-touch"
-                style={{ display: 'flex', alignItems: 'center', gap: 2, borderRadius: 10, backgroundColor: active ? `${specialist.accentColor}20` : undefined, ...(child ? { marginLeft: Math.min(12 * depth, 60), borderLeft: `2px solid ${specialist.accentColor}88`, borderRadius: '2px 10px 10px 2px' } : {}) }}
+                data-thread-depth={depth}
+                className="sai-row"
+                style={{
+                    position: 'relative', display: 'flex', alignItems: 'center', gap: 2, minHeight: narrow ? 52 : 48, borderRadius: 9,
+                    backgroundColor: active ? `${specialist.accentColor}18` : undefined,
+                    boxShadow: active ? `inset 2px 0 0 ${specialist.accentColor}` : undefined,
+                    ...(child ? { marginLeft: Math.min(12 * depth, 12 * MAX_TREE_DEPTH), borderLeft: `1px solid ${T.borderHi}` } : {}),
+                }}
             >
-                {child ? <span aria-hidden="true" style={{ width: 12, height: 1, background: `${specialist.accentColor}aa`, marginLeft: -2, flexShrink: 0 }} /> : null}
-                {child ? <span style={{ flexShrink: 0, marginLeft: 4 }}><AgentAvatar agent={specialist} state={delegationAvatarState(item.delegation_status)} size={22} /></span> : null}
+                {child ? <span aria-hidden="true" style={{ display: 'inline-flex', flexShrink: 0, marginLeft: 4 }}><AgentAvatar agent={specialist} state={delegationAvatarState(item.delegation_status)} size={22} /></span> : null}
                 <button
                     type="button"
                     onClick={() => pickThread(item)}
                     aria-current={active ? 'true' : undefined}
-                    style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2, padding: child ? '5px 6px' : '7px 8px', background: 'transparent', border: 0, color: T.text, cursor: 'pointer', textAlign: 'left' }}
+                    className="sai-row-btn"
+                    style={{
+                        flex: 1, minWidth: 0, minHeight: narrow ? 44 : undefined, display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 2,
+                        padding: child ? '6px 4px 6px 6px' : '7px 4px 7px 10px', background: 'transparent', border: 0,
+                        color: T.text, cursor: 'pointer', textAlign: 'left', borderRadius: 8,
+                    }}
                 >
-                    <span style={{ maxWidth: '100%', fontWeight: active ? 650 : 500, fontSize: child ? 12.5 : 13.5, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.title}</span>
-                    <span style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', overflowWrap: 'anywhere', fontSize: 11, color: T.muted }}>
-                        <span style={{ padding: '0 7px', borderRadius: 999, border: `1px solid ${specialist.accentColor}88`, color: specialist.accentColor, fontWeight: 600 }}>{specialist.displayName}</span>
+                    <span style={{ maxWidth: '100%', fontWeight: active ? 600 : 500, fontSize: child ? 12.5 : 13, lineHeight: '18px', color: T.text, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.title}</span>
+                    <span style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', overflowWrap: 'anywhere', fontSize: 11, lineHeight: '16px', color: T.muted, minWidth: 0 }}>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                            <span aria-hidden="true" style={{ width: 6, height: 6, borderRadius: '50%', background: specialist.accentColor, flexShrink: 0 }} />
+                            <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{specialist.displayName}</span>
+                        </span>
                         {child || orphan ? <StatusPillSmall status={item.delegation_status} progress={item.delegation_progress} /> : null}
-                        {orphan ? <span style={{ padding: '0 6px', borderRadius: 999, border: `1px solid ${T.borderHi}`, color: T.dim }}>Delegated</span> : null}
+                        {orphan ? <span style={{ padding: '0 6px', borderRadius: 999, border: `1px solid ${T.borderHi}`, color: T.dim, fontSize: 10.5, fontWeight: 600 }}>Delegated</span> : null}
                         {item.active_run_id ? <span className="sai-pulse">writing…</span> : badge && child ? null : relativeTime(item.updated_at)}
                     </span>
                 </button>
-                <button
-                    type="button"
-                    onClick={() => void removeThread(item)}
-                    aria-label={confirmDelete === item.id ? `Confirm delete ${item.title}` : `Delete ${item.title}`}
-                    title={confirmDelete === item.id ? 'Click again to delete' : 'Delete'}
-                    style={{ flexShrink: 0, margin: 2, padding: confirmDelete === item.id ? '4px 8px' : 6, background: confirmDelete === item.id ? '#7f1d1d' : 'transparent', border: 0, borderRadius: 8, color: confirmDelete === item.id ? '#fecaca' : T.dim, cursor: 'pointer', fontSize: 12 }}
-                >
-                    {confirmDelete === item.id ? 'Delete?' : <Icon path={ICON.trash} size={14} />}
-                </button>
+                <span className="sai-row-actions" data-visible={confirming ? 'true' : undefined} style={{ display: 'inline-flex', justifyContent: 'center', flexShrink: 0, minWidth: 28, paddingRight: 2 }}>
+                    <button
+                        type="button"
+                        onClick={() => void removeThread(item)}
+                        aria-label={confirming ? `Confirm delete ${item.title}` : `Delete ${item.title}`}
+                        title={confirming ? 'Click again to delete' : 'Delete'}
+                        className="sai-icon-btn"
+                        style={{
+                            minWidth: 28, height: narrow ? 44 : 28, padding: confirming ? '0 7px' : 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                            background: confirming ? '#7f1d1d' : 'transparent', border: 0, borderRadius: 7,
+                            color: confirming ? '#fecaca' : T.dim, cursor: 'pointer', fontSize: 12, fontWeight: 600, whiteSpace: 'nowrap',
+                        }}
+                    >
+                        {confirming ? 'Delete?' : <Icon path={ICON.trash} size={14} />}
+                    </button>
+                </span>
             </li>
         );
     };
 
-    /** One thread plus everything it delegated, recursively (children, grandchildren, ...), capped at depth 4 with a cycle guard. */
-    const MAX_TREE_DEPTH = 4;
+    /** One thread plus everything it delegated, recursively (children, grandchildren, ...), indent capped at depth 4, with a cycle guard. */
     const renderThreadBranch = (item: Thread, depth: number, orphan: boolean, visited: Set<string> = new Set()): ReactNode => {
         if (visited.has(item.id)) return null;
         visited.add(item.id);
-        const descendants = depth < MAX_TREE_DEPTH ? tree.kids.get(item.id) ?? [] : [];
+        const descendants = visibleTree.kids.get(item.id) ?? [];
         return (
             <Fragment key={item.id}>
                 {renderRow(item, depth, orphan)}
@@ -2900,122 +3323,268 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
 
     const showEmpty = conversation.messages.length === 0 && conversation.phase !== 'loading' && !busy;
 
-    return (
-        <div style={{ color: T.text, display: 'grid', gridTemplateColumns: narrow ? 'minmax(0,1fr)' : 'minmax(230px, 290px) minmax(0,1fr)', gap: 16,
-            gridTemplateRows: narrow ? 'auto auto' : 'minmax(0, 1fr)', minWidth: 0, minHeight: 0,
-            // Reserve the host's page padding, title, subtitle and header margin.
-            height: narrow ? 'auto' : 'calc(100dvh - 13.25rem)', overflow: 'hidden',
-        }}>
-            <GlobalStyle />
-
-            {/* Left rail: characters + threads */}
-            <aside className="app-panel" style={{ display: 'flex', flexDirection: 'column', minWidth: 0, height: narrow ? '23rem' : 'auto', minHeight: 0, overflow: 'hidden' }}>
-                <div style={{ padding: '8px 10px', borderBottom: `1px solid ${T.border}`, display: 'flex', flexDirection: 'column', gap: 4, minHeight: 0, maxHeight: narrow ? '58%' : 'clamp(42%, 21rem, 60%)' }}>
-                    <div style={{ fontSize: 11, fontWeight: 600, letterSpacing: '.06em', textTransform: 'uppercase', color: T.muted }}>Characters</div>
-                    <div className="sai-scroll" style={{ display: 'grid', gridTemplateColumns: narrow ? 'repeat(3, minmax(0,1fr))' : 'minmax(0,1fr)', gap: 2, minHeight: 0, overflowY: 'auto', padding: 3 }}>
-                        {roster.map(item => (
+    const sidebar = (
+        <>
+            <div style={{ padding: '12px 12px 8px', display: 'flex', flexDirection: 'column', gap: 8, flexShrink: 0 }}>
+                <button
+                    type="button"
+                    className="sai-newchat"
+                    onClick={newThread}
+                    style={{
+                        width: '100%', height: narrow ? 44 : 40, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 7,
+                        borderRadius: 10, border: `1px solid ${agent.accentColor}40`, background: `${agent.accentColor}18`, color: T.text,
+                        fontSize: 13, lineHeight: '20px', fontWeight: 600, cursor: 'pointer',
+                        ...cssVars({ '--sai-newchat-hover': `${agent.accentColor}26` }),
+                    }}
+                >
+                    <Icon path={ICON.plus} size={16} /> New Chat
+                </button>
+                <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                    <span aria-hidden="true" style={{ position: 'absolute', left: 10, display: 'inline-flex', color: T.dim, pointerEvents: 'none' }}><Icon path={ICON.search} size={14} /></span>
+                    <input
+                        ref={searchRef}
+                        type="search"
+                        value={search}
+                        onChange={event => setSearch(event.target.value)}
+                        onKeyDown={event => { if (event.key === 'Escape' && search.length > 0) { event.preventDefault(); setSearch(''); } }}
+                        aria-label="Search chats"
+                        placeholder="Search chats…"
+                        className="sai-search-input"
+                        style={{
+                            width: '100%', height: narrow ? 44 : 36, boxSizing: 'border-box', background: T.panel, color: T.text,
+                            border: `1px solid ${T.border}`, borderRadius: 9, padding: '0 32px', fontSize: 13, lineHeight: '18px', fontFamily: 'inherit',
+                        }}
+                    />
+                    {search.length > 0 ? (
+                        <button
+                            type="button"
+                            onClick={clearSearch}
+                            aria-label="Clear search"
+                            title="Clear search"
+                            className="sai-search-clear sai-icon-btn"
+                            style={{ position: 'absolute', right: 4, width: narrow ? 36 : 28, height: narrow ? 36 : 28, display: 'grid', placeItems: 'center', background: 'transparent', border: 0, borderRadius: 7, color: T.muted, cursor: 'pointer' }}
+                        >
+                            <Icon path={ICON.close} size={14} />
+                        </button>
+                    ) : null}
+                </div>
+            </div>
+            {roster.length > 1 ? (
+                <div className="sai-scroll" role="group" aria-label="Characters" style={{ display: 'flex', flexShrink: 0, gap: 6, padding: '0 12px 8px', overflowX: 'auto' }}>
+                    {roster.map(item => {
+                        const selected = item.id === agentId;
+                        return (
                             <button
                                 key={item.id}
                                 type="button"
-                                aria-pressed={item.id === agentId} className="sai-touch"
+                                className="sai-char-chip"
+                                aria-pressed={selected}
+                                aria-label={item.displayName}
+                                title={item.displayName}
                                 onClick={() => chooseAgent(item.id)}
                                 style={{
-                                    display: 'flex', alignItems: 'center', flexDirection: narrow ? 'column' : 'row', gap: 8, padding: '6px 8px', minWidth: 0, lineHeight: 1.25, overflowWrap: 'anywhere', borderRadius: 12, cursor: 'pointer', textAlign: 'left', color: T.text,
-                                    background: item.id === agentId ? `linear-gradient(110deg, ${item.accentColor}33, ${item.accentColor}09)` : T.panel, border: `1px solid ${item.id === agentId ? item.accentColor : 'transparent'}`,
+                                    flexShrink: 0, width: narrow ? 44 : 38, height: narrow ? 44 : 38, padding: 0, display: 'grid', placeItems: 'center',
+                                    borderRadius: 10, cursor: 'pointer', border: `1px solid ${selected ? item.accentColor : 'transparent'}`,
+                                    background: selected ? `${item.accentColor}18` : 'transparent',
                                 }}
                             >
-                                <AgentAvatar agent={item} state={configured === false ? 'offline' : item.id === agentId ? avatarState : 'idle'} size={32} />
-                                <span style={{ minWidth: 0, display: 'flex', flexDirection: 'column' }}>
-                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13.5, fontWeight: 600 }}>
-                                        <span style={{ width: 8, height: 8, borderRadius: '50%', background: item.accentColor, flexShrink: 0 }} />
-                                        {item.displayName}
-                                    </span>
-                                    {narrow ? null : <span style={{ fontSize: 11, color: T.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.role}</span>}
-                                </span>
+                                <AgentAvatar agent={item} state={configured === false ? 'offline' : selected ? avatarState : 'idle'} size={30} />
                             </button>
-                        ))}
-                    </div>
+                        );
+                    })}
                 </div>
-
-                <div style={{ padding: '10px 12px 6px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                    <div style={{ fontSize: 11, fontWeight: 600, letterSpacing: '.06em', textTransform: 'uppercase', color: T.muted }}>Threads</div>
-                    <button type="button" className="app-primary-button app-touch-target" onClick={newThread} style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                        <Icon path={ICON.plus} size={14} /> New thread
+            ) : null}
+            <div className="sai-scroll" style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 8px 8px' }}>
+                {listState === 'loading' ? <p style={{ padding: 12, margin: 0, fontSize: 13, color: T.muted }}>Loading conversations…</p> : null}
+                {listState === 'error' ? <p style={{ padding: 12, margin: 0, fontSize: 13, color: T.danger }}>{errorCopy('unavailable')}</p> : null}
+                {listState === 'ready' && threads.length === 0 ? <p style={{ padding: 12, margin: 0, fontSize: 13, color: T.muted }}>No conversations yet. Pick a character and say hello.</p> : null}
+                {listState === 'ready' && threads.length > 0 && search.trim().length > 0 && groupedTop.length === 0 ? (
+                    <div style={{ padding: '20px 10px', display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}>
+                        <p style={{ margin: 0, fontSize: 13, color: T.muted }}>No chats found</p>
+                        <button type="button" className="sai-footer-btn" onClick={clearSearch} style={{ padding: '4px 8px', borderRadius: 8, border: 0, background: 'transparent', color: '#7dd3fc', fontSize: 12, fontWeight: 500, cursor: 'pointer' }}>Clear search</button>
+                    </div>
+                ) : null}
+                {groupedTop.map(group => (
+                    <div key={group.label}>
+                        <div style={{ padding: '16px 10px 6px', fontSize: 11, lineHeight: '16px', fontWeight: 600, color: T.muted }}>{group.label}</div>
+                        <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                            {group.entries.map(entry => renderThreadBranch(entry.thread, 0, entry.orphan))}
+                        </ul>
+                    </div>
+                ))}
+            </div>
+            <div style={{ flexShrink: 0, padding: 12, display: 'flex', flexDirection: 'column', gap: 8, borderTop: `1px solid ${T.border}` }}>
+                <div style={{ display: 'flex', alignItems: 'center', minWidth: 0 }}><StatusPill status={status} loading={loading} /></div>
+                <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 2 }}>
+                    <button
+                        type="button"
+                        className="sai-footer-btn"
+                        disabled={importing}
+                        onClick={() => void importLegacy()}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minHeight: narrow ? 44 : 30, padding: '0 8px', background: 'transparent', border: 0, borderRadius: 8, color: T.muted, fontSize: 12, lineHeight: '18px', fontWeight: 500, cursor: importing ? 'default' : 'pointer', opacity: importing ? 0.7 : 1 }}
+                    >
+                        <Icon path={ICON.import} size={14} /> {importing ? 'Importing…' : 'Legacy import'}
                     </button>
-                </div>
-
-                <div className="sai-scroll" style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 8px 8px' }}>
-                    {listState === 'loading' ? <p style={{ padding: 12, fontSize: 13, color: T.muted }}>Loading conversations…</p> : null}
-                    {listState === 'error' ? <p style={{ padding: 12, fontSize: 13, color: T.danger }}>{errorCopy('unavailable')}</p> : null}
-                    {listState === 'ready' && threads.length === 0 ? <p style={{ padding: 12, fontSize: 13, color: T.muted }}>No conversations yet. Pick a character and say hello.</p> : null}
-                    <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
-                        {tree.top.map(entry => renderThreadBranch(entry.thread, 0, entry.orphan))}
-                    </ul>
-                </div>
-            </aside>
-
-            {/* Main pane */}
-            <main className="app-panel" style={{ display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0, height: narrow ? 'max(34rem, 85dvh)' : 'auto', overflow: 'hidden' }}>
-                <header style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', padding: '12px 16px', borderBottom: `1px solid ${T.border}`, background: `linear-gradient(135deg, ${agent.accentColor}1f, transparent 60%)` }}>
-                    <AgentAvatar agent={agent} state={avatarState} preload size={narrow ? 60 : 80} style={{ borderRadius: 22, background: `${agent.accentColor}12`, boxShadow: `inset 0 0 0 1px ${agent.accentColor}33` }} />
-                    <div style={{ minWidth: 0, flex: '1 1 12rem', overflowWrap: 'anywhere' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                            <h1 style={{ margin: 0, fontSize: 19, fontWeight: 600 }}>{agent.displayName}</h1>
-                            <Presence label={presence} accent={agent.accentColor} />
-                            <StatusPill status={status} loading={loading} />
-                        </div>
-                        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginTop: 5 }}>
-                            {agent.role && <span style={{ padding: '2px 8px', borderRadius: 8, background: `${agent.accentColor}18`, fontSize: 12, color: T.text }}>{agent.role}</span>}
-                            <ModelBadge model={agent.model} />
-                        </div>
-                    </div>
-                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                        <button type="button" className="app-secondary-button app-touch-target" disabled={importing} onClick={() => void importLegacy()}>
-                            {importing ? 'Importing…' : 'Legacy import'}
+                    {config ? (
+                        <button
+                            type="button"
+                            className="sai-footer-btn"
+                            onClick={() => setSettingsOpen(true)}
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minHeight: narrow ? 44 : 30, padding: '0 8px', background: 'transparent', border: 0, borderRadius: 8, color: T.muted, fontSize: 12, lineHeight: '18px', fontWeight: 500, cursor: 'pointer' }}
+                        >
+                            <Icon path={ICON.gear} size={14} /> Settings
                         </button>
-                        {config ? (
-                            <button type="button" className="app-secondary-button app-touch-target" onClick={() => setSettingsOpen(true)} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                                <Icon path={ICON.gear} size={14} /> Settings
+                    ) : null}
+                </div>
+            </div>
+        </>
+    );
+
+    return (
+        <div
+            className="sai-app"
+            style={{
+                color: T.text, position: 'relative', display: 'grid',
+                gridTemplateColumns: narrow ? 'minmax(0,1fr)' : '264px minmax(0,1fr)', gap: 0,
+                gridTemplateRows: 'minmax(0,1fr)', minWidth: 0, minHeight: 0,
+                // Reserve the host's page padding, title, subtitle and header margin.
+                height: narrow ? 'max(30rem, calc(100dvh - 13.25rem))' : 'calc(100dvh - 13.25rem)',
+                overflow: 'hidden', background: T.bg, border: `1px solid ${T.border}`, borderRadius: 16, boxSizing: 'border-box',
+            }}
+        >
+            <GlobalStyle />
+
+            {narrow ? (
+                <>
+                    {drawerOpen ? (
+                        <div
+                            className="sai-backdrop"
+                            aria-hidden="true"
+                            onClick={() => setDrawerOpen(false)}
+                            style={{ position: 'absolute', inset: 0, zIndex: 40, background: 'rgba(0,0,0,.55)' }}
+                        />
+                    ) : null}
+                    {drawerOpen ? (
+                        <aside
+                            ref={drawerRef}
+                            role="dialog"
+                            aria-modal="true"
+                            aria-label="Chats"
+                            style={{
+                                position: 'absolute', top: 0, bottom: 0, left: 0, zIndex: 41, width: 'min(300px, 88vw)',
+                                display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0, overflow: 'hidden',
+                                background: T.bg, borderRight: `1px solid ${T.border}`, boxShadow: '12px 0 40px rgba(0,0,0,.4)',
+                            }}
+                        >
+                            {sidebar}
+                        </aside>
+                    ) : null}
+                </>
+            ) : (
+                <aside style={{ display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0, overflow: 'hidden', background: T.bg, borderRight: `1px solid ${T.border}` }}>
+                    {sidebar}
+                </aside>
+            )}
+
+            <main style={{ display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0, overflow: 'hidden', background: T.canvas }}>
+                <header style={{
+                    display: 'flex', alignItems: 'center', gap: 8, height: narrow ? 52 : 56, padding: narrow ? '0 12px' : '0 20px',
+                    flexShrink: 0, background: T.canvas, borderBottom: `1px solid ${T.border}`, minWidth: 0, boxSizing: 'border-box',
+                }}>
+                    {narrow ? (
+                        <button
+                            ref={drawerTrigger}
+                            type="button"
+                            className="sai-icon-btn"
+                            onClick={() => setDrawerOpen(true)}
+                            aria-label="Open chats"
+                            aria-expanded={drawerOpen}
+                            title="Chats"
+                            style={{ width: 44, height: 44, flexShrink: 0, display: 'grid', placeItems: 'center', background: 'transparent', border: 0, borderRadius: 9, color: T.muted, cursor: 'pointer' }}
+                        >
+                            <Icon path={ICON.menu} size={18} />
+                        </button>
+                    ) : null}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
+                        <AgentAvatar agent={agent} state={avatarState} size={32} style={{ flexShrink: 0 }} />
+                        <span title={agent.role || agent.displayName} style={{ fontSize: 14, lineHeight: '20px', fontWeight: 600, color: T.text, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', flexShrink: 1, minWidth: 0 }}>{agent.displayName}</span>
+                        <Presence label={presence} accent={agent.accentColor} />
+                        {!narrow ? <ModelBadge model={agent.model} /> : null}
+                        {!narrow && thread ? (
+                            <>
+                                <span aria-hidden="true" style={{ color: T.dim, fontSize: 14, lineHeight: '20px', flexShrink: 0 }}>/</span>
+                                <span style={{ fontSize: 13, lineHeight: '18px', fontWeight: 500, color: T.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }}>{thread.title}</span>
+                            </>
+                        ) : null}
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                        {config && !narrow ? (
+                            <button
+                                type="button"
+                                className="sai-icon-btn"
+                                onClick={() => setSettingsOpen(true)}
+                                aria-label="Settings"
+                                title="Settings"
+                                style={{ width: 32, height: 32, display: 'grid', placeItems: 'center', background: 'transparent', border: 0, borderRadius: 8, color: T.muted, cursor: 'pointer' }}
+                            >
+                                <Icon path={ICON.gear} size={15} />
                             </button>
                         ) : null}
+                        <button
+                            type="button"
+                            className="sai-icon-btn"
+                            onClick={newThread}
+                            aria-label="New chat"
+                            title="New chat"
+                            style={{ width: narrow ? 44 : 32, height: narrow ? 44 : 32, display: 'grid', placeItems: 'center', background: 'transparent', border: 0, borderRadius: 8, color: T.muted, cursor: 'pointer' }}
+                        >
+                            <Icon path={ICON.plus} size={16} />
+                        </button>
                     </div>
                 </header>
 
                 {notice ? (
-                    <div role="status" style={{ margin: '10px 16px 0', padding: '8px 12px', borderRadius: 10, fontSize: 13, border: `1px solid ${notice.tone === 'ok' ? '#064e3b' : '#7f1d1d99'}`, background: notice.tone === 'ok' ? '#022c2299' : '#450a0a66', color: notice.tone === 'ok' ? '#6ee7b7' : '#fca5a5' }}>
+                    <div role="status" style={{ flexShrink: 0, margin: narrow ? '8px 12px 0' : '10px 20px 0', padding: '8px 12px', borderRadius: 10, fontSize: 13, border: `1px solid ${notice.tone === 'ok' ? '#064e3b' : '#7f1d1d99'}`, background: notice.tone === 'ok' ? '#022c2299' : '#450a0a66', color: notice.tone === 'ok' ? '#6ee7b7' : '#fca5a5' }}>
                         {notice.text}
                     </div>
                 ) : null}
 
-                <div className="sai-scroll" style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 16 }}>
-                    {conversation.phase === 'loading' ? <p style={{ fontSize: 13, color: T.muted }}>Loading conversation…</p> : null}
-                    {thread ? <ChildBanner thread={thread} parent={conversation.parent} lookup={lookup} onBack={openById} /> : null}
-                    {showEmpty && conversation.delegations.length === 0 ? (
-                        <div style={{ maxWidth: 640, margin: '10px auto', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14, textAlign: 'center' }}>
-                            <div key={agent.id} className="sai-pop" style={{ width: '100%', display: 'grid', justifyItems: 'center', padding: '10px 0', background: `radial-gradient(ellipse closest-side, ${agent.accentColor}26, transparent)` }}>
-                                <AgentAvatar agent={agent} state={avatarState === 'idle' && agent.availableAssets.includes('excited') ? 'excited' : avatarState} size={narrow ? 144 : 188} />
+                <div className="sai-scroll" style={{ flex: 1, minHeight: 0, overflowY: 'auto', display: 'flex', flexDirection: 'column', padding: narrow ? '18px 14px 14px' : '28px 24px 24px' }}>
+                    <div style={{ width: '100%', maxWidth: 760, margin: '0 auto', flex: '1 0 auto', display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+                        {conversation.phase === 'loading' ? <p style={{ margin: 0, fontSize: 13, color: T.muted }}>Loading conversation…</p> : null}
+                        {thread ? <ChildBanner thread={thread} parent={conversation.parent} lookup={lookup} onBack={openById} /> : null}
+                        {showEmpty && conversation.delegations.length === 0 ? (
+                            <div style={{ flex: '1 0 auto', width: '100%', maxWidth: 720, margin: '0 auto', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '24px 0', textAlign: 'center', minWidth: 0 }}>
+                                <div style={{ width: 'min(100%, 540px)', display: 'flex', flexDirection: 'column', alignItems: 'center', minWidth: 0 }}>
+                                    <div key={agent.id} className="sai-pop" style={{ position: 'relative', width: '100%', display: 'grid', placeItems: 'center', minHeight: narrow ? 88 : 112, marginBottom: 16 }}>
+                                        <div aria-hidden="true" className="sai-glow" style={{ position: 'absolute', left: '50%', top: '50%', width: 220, height: 160, pointerEvents: 'none', background: `radial-gradient(ellipse at center, ${agent.accentColor}26, transparent 70%)`, transform: 'translate(-50%,-50%)', filter: 'blur(2px)' }} />
+                                        <AgentAvatar agent={agent} state={avatarState === 'idle' && agent.availableAssets.includes('excited') ? 'excited' : avatarState} size={narrow ? 88 : 112} style={{ position: 'relative' }} />
+                                    </div>
+                                    <div style={{ fontSize: narrow ? 21 : 26, lineHeight: narrow ? '29px' : '34px', fontWeight: 600, letterSpacing: '-.025em', color: T.text, maxWidth: 500, overflowWrap: 'anywhere', marginBottom: 28 }}>{agent.greeting}</div>
+                                    <div style={{ width: '100%', minWidth: 0 }}><PromptChips agent={agent} onPick={send} /></div>
+                                </div>
                             </div>
-                            <div style={{ fontSize: narrow ? 18 : 21, fontWeight: 600, lineHeight: 1.4, maxWidth: 510, overflowWrap: 'anywhere' }}>{agent.greeting}</div>
-                            <div style={{ display: 'flex', justifyContent: 'center' }}><PromptChips agent={agent} onPick={send} /></div>
-                        </div>
-                    ) : (
-                        <Transcript agent={agent} lookup={lookup} messages={conversation.messages} stream={conversation.stream} activity={conversation.activity} phase={conversation.phase} delegations={conversation.delegations} onOpenThread={openById} />
-                    )}
+                        ) : (
+                            <Transcript agent={agent} lookup={lookup} messages={conversation.messages} stream={conversation.stream} activity={conversation.activity} phase={conversation.phase} delegations={conversation.delegations} onOpenThread={openById} />
+                        )}
+                    </div>
                 </div>
 
-                <div style={{ padding: '8px 16px 14px', borderTop: `1px solid ${T.border}`, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    {conversation.error ? <ErrorBanner code={conversation.error} onClose={() => conversation.setError(null)} /> : null}
-                    <Composer
-                        value={draft}
-                        onChange={setDraft}
-                        onSend={() => send(draft)}
-                        onCancel={() => void conversation.cancel()}
-                        phase={conversation.phase}
-                        accent={agent.accentColor}
-                        placeholder={`Message ${agent.displayName}… (Enter to send, Shift+Enter for a new line)`}
-                        flags={flags}
-                        onFlags={setFlags}
-                    />
+                <div className="sai-composer-dock" style={{ padding: narrow ? '0 14px max(12px, env(safe-area-inset-bottom))' : '0 24px 20px' }}>
+                    <div style={{ width: '100%', maxWidth: 760, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
+                        {conversation.error ? <ErrorBanner code={conversation.error} onClose={() => conversation.setError(null)} /> : null}
+                        <Composer
+                            value={draft}
+                            onChange={setDraft}
+                            onSend={() => send(draft)}
+                            onCancel={() => void conversation.cancel()}
+                            phase={conversation.phase}
+                            accent={agent.accentColor}
+                            placeholder={`Message ${agent.displayName}…`}
+                            flags={flags}
+                            onFlags={setFlags}
+                        />
+                    </div>
                 </div>
             </main>
 
