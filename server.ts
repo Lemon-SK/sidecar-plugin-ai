@@ -386,7 +386,9 @@ const iso = (column: string) => `to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-
 const THREAD_COLUMNS = `t.id, t.title, t.model, t.status, t.agent_id,
     CASE WHEN t.active_run_id LIKE 'pending:%' THEN NULL ELSE t.active_run_id END AS active_run_id, t.last_event_seq,
     t.parent_thread_id, t.delegation_id, t.delegated_by_agent_id, t.delegation_status, t.delegation_progress, t.delegation_summary,
-    ${iso('t.created_at')} AS created_at, ${iso('t.updated_at')} AS updated_at`;
+    t.group_id, ${iso('t.created_at')} AS created_at, ${iso('t.updated_at')} AS updated_at`;
+
+const GROUP_COLUMNS = `g.id, g.name, g.sort_order, ${iso('g.created_at')} AS created_at, ${iso('g.updated_at')} AS updated_at`;
 
 const MESSAGE_COLUMNS = `m.id, m.thread_id, m.role, m.content, m.agent_id, ${iso('m.created_at')} AS created_at`;
 
@@ -399,6 +401,16 @@ const createThreadSchema = z.object({
     model: z.string().trim().max(128).refine(value => MODEL_ID.test(value), 'Unknown model id.').optional(),
     agentId: z.string().regex(AGENT_SLUG).optional(),
 }).strict();
+
+const MAX_GROUP_NAME = 60;
+const MAX_THREAD_TITLE = 160;
+const groupNameSchema = z.string().trim().min(1).max(MAX_GROUP_NAME);
+const createGroupSchema = z.object({ name: groupNameSchema }).strict();
+const updateGroupSchema = z.object({ name: groupNameSchema }).strict();
+const updateThreadSchema = z.object({
+    title: z.string().trim().min(1).max(MAX_THREAD_TITLE).optional(),
+    groupId: z.string().trim().min(1).max(64).nullable().optional(),
+}).strict().refine(value => value.title !== undefined || value.groupId !== undefined, { message: 'Nothing to update.' });
 
 const contextFlagsSchema = z.object({
     tickets: z.boolean().optional(),
@@ -447,6 +459,15 @@ const findThread = async (tx: SqlExecutor, threadId: string, userId: string) => 
     const rows = await tx.query(
         `SELECT ${THREAD_COLUMNS} FROM ai_threads t WHERE t.id = $1 AND t.user_id = $2 LIMIT 1`,
         [threadId, userId],
+    );
+    return rows[0] ?? null;
+};
+
+/** One owned custom thread group, or `null` (another user's group is indistinguishable from a missing one). */
+const findGroup = async (tx: SqlExecutor, groupId: string, userId: string) => {
+    const rows = await tx.query(
+        `SELECT ${GROUP_COLUMNS} FROM ai_thread_groups g WHERE g.id = $1 AND g.user_id = $2 LIMIT 1`,
+        [groupId, userId],
     );
     return rows[0] ?? null;
 };
@@ -1399,6 +1420,58 @@ const getThread = async (raw: unknown) => {
     }
 };
 
+/** PATCH threads/:id — rename an owned thread and/or move it between custom groups. */
+const updateThread = async (raw: unknown) => {
+    const ctx = asContext(raw);
+    const database = ctx.db;
+    if (!database) return fail(503, 'unavailable');
+    const userId = actorUserId(ctx.actor);
+    if (!userId) return fail(401, 'unauthenticated');
+
+    const id = safeId(ctx.params?.id);
+    if (!id) return fail(400, 'invalid_request');
+    const parsed = updateThreadSchema.safeParse(ctx.body ?? {});
+    if (!parsed.success) return fail(400, 'invalid_request');
+
+    const { title } = parsed.data;
+    let nextGroupId: string | null | undefined;
+    if (parsed.data.groupId === null) {
+        nextGroupId = null;
+    } else if (parsed.data.groupId !== undefined) {
+        const groupId = safeId(parsed.data.groupId);
+        if (!groupId) return fail(400, 'invalid_request');
+        nextGroupId = groupId;
+    }
+
+    try {
+        if (nextGroupId !== undefined && nextGroupId !== null) {
+            const owned = await findGroup(database, nextGroupId, userId);
+            if (!owned) return fail(404, 'not_found');
+        }
+        // A title change bumps updated_at; a group move keeps it stable so the list order doesn't scramble.
+        if (title !== undefined && nextGroupId !== undefined) {
+            await database.query(
+                'UPDATE ai_threads SET title = $3::text, group_id = $4::text, updated_at = NOW() WHERE id = $1 AND user_id = $2',
+                [id, userId, title, nextGroupId],
+            );
+        } else if (title !== undefined) {
+            await database.query(
+                'UPDATE ai_threads SET title = $3::text, updated_at = NOW() WHERE id = $1 AND user_id = $2',
+                [id, userId, title],
+            );
+        } else {
+            await database.query(
+                'UPDATE ai_threads SET group_id = $3::text WHERE id = $1 AND user_id = $2',
+                [id, userId, nextGroupId],
+            );
+        }
+        const thread = await findThread(database, id, userId);
+        return thread ? ok({ thread }) : fail(404, 'not_found');
+    } catch {
+        return fail(503, 'unavailable');
+    }
+};
+
 /** DELETE threads/:id — its messages go with it (`ON DELETE CASCADE`). */
 const deleteThread = async (raw: unknown) => {
     const ctx = asContext(raw);
@@ -1413,6 +1486,101 @@ const deleteThread = async (raw: unknown) => {
     try {
         const rows = await database.query(
             'DELETE FROM ai_threads WHERE id = $1 AND user_id = $2 RETURNING id',
+            [id, userId],
+        );
+        return rows[0] ? ok({ deleted: String(rows[0].id ?? id) }) : fail(404, 'not_found');
+    } catch {
+        return fail(503, 'unavailable');
+    }
+};
+
+/** GET groups — the actor's own custom thread groups, in display order. */
+const listGroups = async (raw: unknown) => {
+    const ctx = asContext(raw);
+    const database = ctx.db;
+    if (!database) return fail(503, 'unavailable');
+    const userId = actorUserId(ctx.actor);
+    if (!userId) return fail(401, 'unauthenticated');
+
+    try {
+        const rows = await database.query(
+            `SELECT ${GROUP_COLUMNS} FROM ai_thread_groups g
+              WHERE g.user_id = $1 ORDER BY g.sort_order ASC, g.created_at ASC LIMIT ${MAX_LIST}`,
+            [userId],
+        );
+        return ok({ items: rows });
+    } catch {
+        return fail(503, 'unavailable');
+    }
+};
+
+/** POST groups — create one named custom group for the acting user. */
+const createGroup = async (raw: unknown) => {
+    const ctx = asContext(raw);
+    const database = ctx.db;
+    if (!database) return fail(503, 'unavailable');
+    const userId = actorUserId(ctx.actor);
+    if (!userId) return fail(401, 'unauthenticated');
+
+    const parsed = createGroupSchema.safeParse(ctx.body ?? {});
+    if (!parsed.success) return fail(400, 'invalid_request');
+
+    try {
+        const inserted = await database.query(
+            `INSERT INTO ai_thread_groups (id, user_id, name, sort_order)
+             VALUES (gen_random_uuid()::text, $1, $2, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM ai_thread_groups WHERE user_id = $1))
+             RETURNING id`,
+            [userId, parsed.data.name],
+        );
+        const id = safeId(inserted[0]?.id);
+        if (!id) return fail(503, 'unavailable');
+        const group = await findGroup(database, id, userId);
+        return group ? ok({ group }, 201) : fail(503, 'unavailable');
+    } catch {
+        return fail(503, 'unavailable');
+    }
+};
+
+/** PATCH groups/:id — rename one owned custom group. */
+const updateGroup = async (raw: unknown) => {
+    const ctx = asContext(raw);
+    const database = ctx.db;
+    if (!database) return fail(503, 'unavailable');
+    const userId = actorUserId(ctx.actor);
+    if (!userId) return fail(401, 'unauthenticated');
+
+    const id = safeId(ctx.params?.id);
+    if (!id) return fail(400, 'invalid_request');
+    const parsed = updateGroupSchema.safeParse(ctx.body ?? {});
+    if (!parsed.success) return fail(400, 'invalid_request');
+
+    try {
+        const rows = await database.query(
+            'UPDATE ai_thread_groups SET name = $3::text, updated_at = NOW() WHERE id = $1 AND user_id = $2 RETURNING id',
+            [id, userId, parsed.data.name],
+        );
+        if (!rows[0]) return fail(404, 'not_found');
+        const group = await findGroup(database, id, userId);
+        return group ? ok({ group }) : fail(404, 'not_found');
+    } catch {
+        return fail(503, 'unavailable');
+    }
+};
+
+/** DELETE groups/:id — `ON DELETE SET NULL` ungroups its threads automatically. */
+const deleteGroup = async (raw: unknown) => {
+    const ctx = asContext(raw);
+    const database = ctx.db;
+    if (!database) return fail(503, 'unavailable');
+    const userId = actorUserId(ctx.actor);
+    if (!userId) return fail(401, 'unauthenticated');
+
+    const id = safeId(ctx.params?.id);
+    if (!id) return fail(400, 'invalid_request');
+
+    try {
+        const rows = await database.query(
+            'DELETE FROM ai_thread_groups WHERE id = $1 AND user_id = $2 RETURNING id',
             [id, userId],
         );
         return rows[0] ? ok({ deleted: String(rows[0].id ?? id) }) : fail(404, 'not_found');
@@ -3497,7 +3665,12 @@ export const routes = [
     { id: 'list-threads', handler: listThreads },
     { id: 'create-thread', handler: createThread },
     { id: 'get-thread', handler: getThread },
+    { id: 'update-thread', handler: updateThread },
     { id: 'delete-thread', handler: deleteThread },
+    { id: 'list-groups', handler: listGroups },
+    { id: 'create-group', handler: createGroup },
+    { id: 'update-group', handler: updateGroup },
+    { id: 'delete-group', handler: deleteGroup },
     { id: 'post-message', handler: postMessage },
     { id: 'poll-run', handler: pollRun },
     { id: 'cancel-run', handler: cancelRun },

@@ -19,8 +19,8 @@
  * Every data call is a same-origin `fetch` against `/api/p/plugin.ai/...` — this plugin's own `server.ts`, behind the
  * host's permission gate. No key or signing secret ever reaches this file.
  */
-import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import type { CSSProperties, ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
 
 /* -------------------------------------------------------------------------- */
 /* Characters (dynamic: stored by the plugin server, none are bundled)        */
@@ -354,6 +354,16 @@ type Thread = {
     delegation_status: DelegationStatus | null;
     delegation_progress: number;
     delegation_summary: string | null;
+    /** Custom user group (v2.2): `null` means ungrouped. */
+    group_id: string | null;
+};
+
+type ThreadGroup = {
+    id: string;
+    name: string;
+    sort_order: number;
+    created_at: string;
+    updated_at: string;
 };
 
 type DelegationStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
@@ -475,6 +485,18 @@ const parseThread = (value: unknown): Thread | null => {
         delegation_status: delegationStatusOf(value.delegation_status),
         delegation_progress: Number.isFinite(Number(value.delegation_progress)) ? Math.max(0, Math.min(100, Math.round(Number(value.delegation_progress)))) : 0,
         delegation_summary: typeof value.delegation_summary === 'string' && value.delegation_summary.length > 0 ? value.delegation_summary : null,
+        group_id: typeof value.group_id === 'string' && value.group_id.length > 0 ? value.group_id : null,
+    };
+};
+
+const parseGroup = (value: unknown): ThreadGroup | null => {
+    if (!isRecord(value) || typeof value.id !== 'string' || value.id.length === 0) return null;
+    return {
+        id: value.id,
+        name: str(value.name).trim() || 'Group',
+        sort_order: Number.isFinite(Number(value.sort_order)) ? Number(value.sort_order) : 0,
+        created_at: str(value.created_at),
+        updated_at: str(value.updated_at),
     };
 };
 
@@ -545,6 +567,17 @@ const parseMessage = (value: unknown): Message | null => {
 
 const parseThreadList = (body: unknown): Thread[] =>
     isRecord(body) && Array.isArray(body.items) ? body.items.map(parseThread).filter((item): item is Thread => item !== null) : [];
+
+const parseGroupList = (body: unknown): ThreadGroup[] => {
+    const raw = Array.isArray(body)
+        ? body
+        : isRecord(body) && Array.isArray(body.items)
+            ? body.items
+            : isRecord(body) && Array.isArray(body.groups)
+                ? body.groups
+                : [];
+    return raw.map(parseGroup).filter((item): item is ThreadGroup => item !== null);
+};
 
 const parseStatus = (body: unknown): Status | null => {
     if (!isRecord(body)) return null;
@@ -987,8 +1020,13 @@ const useConversation = (base: string, onChanged?: () => void, nameOf?: (id: Age
         changed.current?.();
     }, [base, poll]);
 
+    /** Keeps the open conversation in step after a sidebar rename or group move. */
+    const applyThread = useCallback((updated: Thread) => {
+        setThread(current => (current && current.id === updated.id ? updated : current));
+    }, []);
+
     const delegations = useMemo(() => mergeDelegations(children, live), [children, live]);
-    return { thread, messages, phase, stream, activity, error, flash, children, parent, delegations, setError, open, reset, send, cancel };
+    return { thread, messages, phase, stream, activity, error, flash, children, parent, delegations, setError, open, reset, send, cancel, applyThread };
 };
 
 const deriveAvatarState = (input: { configured: boolean | null; phase: Phase; activity: string | null; error: string | null; flash: boolean }): AvatarState => {
@@ -1087,6 +1125,14 @@ const GLOBAL_CSS = `
 .sai-msg:hover .sai-msg-actions,.sai-msg:focus-within .sai-msg-actions{opacity:1}
 .sai-copy-btn{transition:background-color .15s ease,color .15s ease}
 .sai-copy-btn:hover{background-color:rgba(255,255,255,.07);color:#f4f4f5}
+.sai-menu-item{transition:background-color .12s ease,color .12s ease}
+.sai-menu-item:hover,.sai-menu-item:focus-visible{background-color:rgba(255,255,255,.08)!important}
+.sai-menu-item[data-danger="true"]{color:#fca5a5}
+.sai-menu-item[data-danger="true"]:hover,.sai-menu-item[data-danger="true"]:focus-visible{background-color:rgba(248,113,113,.14)!important;color:#fecaca}
+.sai-group-header{transition:background-color .14s ease}
+.sai-group-header:hover{background-color:rgba(255,255,255,.04)}
+.sai-group-header .sai-row-actions{opacity:0;transition:opacity .14s ease}
+.sai-group-header:hover .sai-row-actions,.sai-group-header:focus-within .sai-row-actions,.sai-group-header .sai-row-actions[data-visible="true"]{opacity:1}
 .sai-prompt-row{transition:background-color .14s ease,color .14s ease}
 .sai-prompt-row:hover{background-color:rgba(255,255,255,.045)!important;color:#ffffff!important}
 .sai-composer{transition:border-color .18s ease,box-shadow .18s ease}
@@ -1101,7 +1147,7 @@ const GLOBAL_CSS = `
 .sai-composer-dock::before{content:"";position:absolute;left:0;right:0;top:-28px;height:28px;pointer-events:none;background:linear-gradient(to top,#0d0d10 0%,rgba(13,13,16,0) 100%)}
 .sai-stop:hover{background-color:rgba(248,113,113,.24)!important}
 @media (hover: none),(pointer: coarse){
-.sai-row-actions,.sai-msg-actions{opacity:1}
+.sai-row-actions,.sai-msg-actions,.sai-group-header .sai-row-actions{opacity:1}
 .sai-row-actions{min-width:44px!important}
 .sai-row-actions button{min-width:44px;min-height:44px}
 .sai-msg-actions{height:auto!important;min-height:44px}
@@ -1111,7 +1157,7 @@ const GLOBAL_CSS = `
 }
 @media (prefers-reduced-motion: reduce){
 .sai-pulse,.sai-pop,.sai-breathe,.sai-halo,.sai-ring,.sai-glow,.sai-drawer,.sai-shimmer{animation:none}
-.sai-progress,.sai-touch,.sai-icon-btn,.sai-newchat,.sai-char-chip,.sai-footer-btn,.sai-row,.sai-row-actions,.sai-msg-actions,.sai-copy-btn,.sai-prompt-row,.sai-composer,.sai-chip{transition:none}
+.sai-progress,.sai-touch,.sai-icon-btn,.sai-newchat,.sai-char-chip,.sai-footer-btn,.sai-row,.sai-row-actions,.sai-msg-actions,.sai-copy-btn,.sai-prompt-row,.sai-composer,.sai-chip,.sai-menu-item,.sai-group-header{transition:none}
 .sai-touch:is(:hover,:focus-visible,:active){transform:none}
 }
 .sai-scroll{scrollbar-width:thin;scrollbar-color:#383840 transparent}
@@ -1175,6 +1221,79 @@ const ICON = {
     arrowUpRight: 'M7 17 17 7M7 7h10v10',
     menu: 'M4 7h16M4 12h16M4 17h16',
     import: 'M12 3v12M7 10l5 5 5-5M4 21h16',
+    folder: 'M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z',
+    folderPlus: 'M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2ZM12 10v6M9 13h6',
+    more: 'M5 12h.01M12 12h.01M19 12h.01',
+    edit: 'M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z',
+    link: 'M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71',
+};
+
+const menuItemStyle: CSSProperties = {
+    display: 'flex', alignItems: 'center', gap: 8, width: '100%', minHeight: 34, padding: '0 9px',
+    background: 'transparent', border: 0, borderRadius: 8, color: T.text, fontSize: 13, lineHeight: '18px',
+    fontWeight: 500, cursor: 'pointer', textAlign: 'left', fontFamily: 'inherit', whiteSpace: 'nowrap',
+};
+const menuDividerStyle: CSSProperties = { height: 1, margin: '4px 3px', background: T.hairline, flexShrink: 0 };
+const menuHeadingStyle: CSSProperties = {
+    padding: '5px 9px 3px', fontSize: 10.5, lineHeight: '14px', fontWeight: 700, letterSpacing: '.06em',
+    textTransform: 'uppercase', color: T.dim,
+};
+const menuInputStyle: CSSProperties = {
+    width: '100%', boxSizing: 'border-box', height: 32, padding: '0 8px', background: T.bg, color: T.text,
+    border: `1px solid ${T.borderHi}`, borderRadius: 8, fontSize: 13, lineHeight: '18px', outline: 'none', fontFamily: 'inherit',
+};
+
+/** Viewport-clamped floating dark menu; rendered at the workspace root so no sidebar overflow clips it. */
+const FloatingMenu = ({ x, y, label, resetKey, width = 232, children }: {
+    x: number; y: number; label: string; resetKey: string; width?: number; children: ReactNode;
+}) => {
+    const ref = useRef<HTMLDivElement | null>(null);
+    const [pos, setPos] = useState<{ left: number; top: number }>(() => ({ left: x, top: y }));
+    useLayoutEffect(() => {
+        const element = ref.current;
+        if (!element) return;
+        const rect = element.getBoundingClientRect();
+        const viewportWidth = window.innerWidth;
+        const viewportHeight = window.innerHeight;
+        const left = Math.max(8, Math.min(x, viewportWidth - rect.width - 8));
+        const top = Math.max(8, Math.min(y, viewportHeight - rect.height - 8));
+        setPos(current => (current.left === left && current.top === top ? current : { left, top }));
+    }, [x, y, resetKey]);
+    // Keyboard access: focus the first item on open (unless an input inside already has focus).
+    useEffect(() => {
+        const element = ref.current;
+        if (!element || element.contains(document.activeElement)) return;
+        element.querySelector<HTMLElement>('[role^="menuitem"]')?.focus();
+    }, []);
+    const onMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+        if ((event.target as HTMLElement).tagName === 'INPUT') return;
+        const items = Array.from(ref.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? []);
+        if (items.length === 0) return;
+        event.preventDefault();
+        const index = items.indexOf(document.activeElement as HTMLElement);
+        const next = event.key === 'ArrowDown' ? (index + 1) % items.length : (index - 1 + items.length) % items.length;
+        items[next]?.focus();
+    };
+    return (
+        <div
+            ref={ref}
+            role="menu"
+            aria-label={label}
+            data-sai-menu="true"
+            className="sai-pop"
+            onKeyDown={onMenuKeyDown}
+            onContextMenu={event => event.preventDefault()}
+            style={{
+                position: 'fixed', left: pos.left, top: pos.top, zIndex: 95, width, maxHeight: 'calc(100dvh - 16px)',
+                overflowY: 'auto', boxSizing: 'border-box', padding: 6, display: 'flex', flexDirection: 'column', gap: 2,
+                background: '#18181b', border: `1px solid ${T.borderHi}`, borderRadius: 12,
+                boxShadow: '0 18px 48px rgba(0,0,0,.6), 0 2px 8px rgba(0,0,0,.45)', fontFamily: 'inherit',
+            }}
+        >
+            {children}
+        </div>
+    );
 };
 
 const StatusPill = ({ status, loading }: { status: Status | null; loading: boolean }) => {
@@ -2998,6 +3117,10 @@ const threadGroupOf = (updatedAt: string, now: number = Date.now()): ThreadGroup
     return 'Older';
 };
 
+type ContextMenuState =
+    | { kind: 'thread'; threadId: string; x: number; y: number }
+    | { kind: 'group'; groupId: string; x: number; y: number };
+
 export const AiWorkspace = ({ apiBase }: PageProps) => {
     const base = safeBase(apiBase);
     const narrow = useNarrow();
@@ -3016,7 +3139,20 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
     const [importing, setImporting] = useState(false);
     const [search, setSearch] = useState('');
     const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+    const [collapsedCustomGroups, setCollapsedCustomGroups] = useState<Record<string, boolean>>({});
     const [collapsedBranches, setCollapsedBranches] = useState<Record<string, boolean>>({});
+    const [groups, setGroups] = useState<ThreadGroup[]>([]);
+    const [creatingGroup, setCreatingGroup] = useState(false);
+    const [newGroupName, setNewGroupName] = useState('');
+    const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null);
+    const [renameGroupName, setRenameGroupName] = useState('');
+    const [renamingThreadId, setRenamingThreadId] = useState<string | null>(null);
+    const [renameThreadTitle, setRenameThreadTitle] = useState('');
+    const [menu, setMenu] = useState<ContextMenuState | null>(null);
+    const [menuNewGroup, setMenuNewGroup] = useState(false);
+    const [menuNewGroupName, setMenuNewGroupName] = useState('');
+    const groupRenameDoneRef = useRef(false);
+    const threadRenameDoneRef = useRef(false);
     const [drawerOpen, setDrawerOpen] = useState(false);
     const searchRef = useRef<HTMLInputElement | null>(null);
     const drawerRef = useRef<HTMLElement | null>(null);
@@ -3037,12 +3173,21 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
         return items;
     }, [base]);
 
+    const loadGroups = useCallback(async (): Promise<ThreadGroup[]> => {
+        const result = await api(`${base}/groups`);
+        if (!result.ok) return [];
+        const items = parseGroupList(result.body);
+        setGroups(items);
+        return items;
+    }, [base]);
+
     const conversation = useConversation(base, () => { void loadThreads(); }, id => lookup(id).displayName);
-    const { open: openThread, reset, thread } = conversation;
+    const { open: openThread, reset, thread, applyThread } = conversation;
 
     // First paint: the user's conversations with the newest one open, and whether this user may configure the plugin.
     useEffect(() => {
         let cancelled = false;
+        void loadGroups();
         void (async () => {
             const items = await loadThreads();
             // `?thread=<id>` deep-links a thread (e.g. a delegated child opened from the floating overlay).
@@ -3063,7 +3208,7 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
             if (!cancelled && result.ok) setConfig(parseConfig(result.body));
         });
         return () => { cancelled = true; };
-    }, [base, loadThreads, openThread]);
+    }, [base, loadThreads, loadGroups, openThread]);
 
     // A thread created by the first message must show up in the rail straight away.
     const threadId = thread?.id ?? null;
@@ -3105,6 +3250,46 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
             drawerTrigger.current?.focus();
         };
     }, [narrow, drawerOpen]);
+
+    const closeMenu = useCallback(() => {
+        setMenu(null);
+        setMenuNewGroup(false);
+        setMenuNewGroupName('');
+    }, []);
+
+    // Context menus close on outside click, Escape, or any scroll/resize (except scrolling inside the menu itself).
+    useEffect(() => {
+        if (!menu) return undefined;
+        const onPointerDown = (event: MouseEvent) => {
+            const target = event.target instanceof Element ? event.target : null;
+            if (target?.closest('[data-sai-menu="true"]')) return;
+            closeMenu();
+        };
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key !== 'Escape') return;
+            const target = event.target instanceof Element ? event.target : null;
+            // The "new group" input inside the thread menu owns its own Escape (cancel the input only).
+            if (target?.closest('[data-sai-menu="true"]') && target.tagName === 'INPUT') return;
+            event.preventDefault();
+            event.stopPropagation();
+            closeMenu();
+        };
+        const onScrollOrResize = (event: Event) => {
+            const target = event.target instanceof Element ? event.target : null;
+            if (target?.closest('[data-sai-menu="true"]')) return;
+            closeMenu();
+        };
+        document.addEventListener('mousedown', onPointerDown, true);
+        document.addEventListener('keydown', onKeyDown, true);
+        window.addEventListener('scroll', onScrollOrResize, true);
+        window.addEventListener('resize', onScrollOrResize);
+        return () => {
+            document.removeEventListener('mousedown', onPointerDown, true);
+            document.removeEventListener('keydown', onKeyDown, true);
+            window.removeEventListener('scroll', onScrollOrResize, true);
+            window.removeEventListener('resize', onScrollOrResize);
+        };
+    }, [menu, closeMenu]);
 
     const configured = status ? status.mode !== 'unconfigured' : null;
     const { avatarState, presence } = companionPresence(conversation, configured);
@@ -3206,30 +3391,42 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
         return { top, kids };
     }, [tree, search, lookup]);
 
-    const groupedTop = useMemo(() => {
-        const sorted = [...visibleTree.top].sort((a, b) => {
+    // Custom groups own top-level threads whose `group_id` points at a live group; everything else stays in date buckets.
+    const sidebarGroups = useMemo(() => {
+        const sortEntries = (entries: Array<{ thread: Thread; orphan: boolean }>) => [...entries].sort((a, b) => {
             const ta = Date.parse(a.thread.updated_at);
             const tb = Date.parse(b.thread.updated_at);
             return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
         });
+        const knownGroups = new Set(groups.map(group => group.id));
+        const byGroup = new Map<string, Array<{ thread: Thread; orphan: boolean }>>();
+        const ungrouped: Array<{ thread: Thread; orphan: boolean }> = [];
+        for (const entry of visibleTree.top) {
+            const groupId = entry.thread.group_id;
+            if (groupId && knownGroups.has(groupId)) {
+                const list = byGroup.get(groupId);
+                if (list) list.push(entry);
+                else byGroup.set(groupId, [entry]);
+            } else {
+                ungrouped.push(entry);
+            }
+        }
+        const custom = groups.map(group => ({ group, entries: sortEntries(byGroup.get(group.id) ?? []) }));
         const buckets = new Map<ThreadGroupLabel, Array<{ thread: Thread; orphan: boolean }>>();
-        for (const entry of sorted) {
+        for (const entry of sortEntries(ungrouped)) {
             const label = threadGroupOf(entry.thread.updated_at);
             const bucket = buckets.get(label);
             if (bucket) bucket.push(entry);
             else buckets.set(label, [entry]);
         }
-        return THREAD_GROUPS.flatMap(label => {
+        const dated = THREAD_GROUPS.flatMap(label => {
             const entries = buckets.get(label);
             return entries && entries.length > 0 ? [{ label, entries }] : [];
         });
-    }, [visibleTree]);
+        return { custom, dated };
+    }, [visibleTree, groups]);
 
-    const removeThread = async (item: Thread) => {
-        if (confirmDelete !== item.id) {
-            setConfirmDelete(item.id);
-            return;
-        }
+    const deleteThreadNow = async (item: Thread) => {
         setConfirmDelete(null);
         const result = await api(`${base}/threads/${enc(item.id)}`, { method: 'DELETE' });
         if (!result.ok && result.status !== 404) {
@@ -3237,8 +3434,168 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
             return;
         }
         if (thread?.id === item.id) reset();
+        setThreads(prev => prev.filter(entry => entry.id !== item.id));
         void loadThreads();
     };
+
+    const removeThread = async (item: Thread) => {
+        if (confirmDelete !== item.id) {
+            setConfirmDelete(item.id);
+            return;
+        }
+        await deleteThreadNow(item);
+    };
+
+    const createGroup = async (rawName: string): Promise<ThreadGroup | null> => {
+        const name = rawName.trim().slice(0, 60);
+        if (!name) return null;
+        const result = await api(`${base}/groups`, { method: 'POST', body: { name } });
+        if (!result.ok) {
+            setNotice({ tone: 'error', text: errorCopy(errorCode(result)) });
+            return null;
+        }
+        const group = isRecord(result.body) ? parseGroup(result.body.group) : null;
+        if (!group) {
+            await loadGroups();
+            return null;
+        }
+        setGroups(prev => {
+            const next = prev.some(entry => entry.id === group.id)
+                ? prev.map(entry => (entry.id === group.id ? group : entry))
+                : [...prev, group];
+            return next.sort((a, b) => a.sort_order - b.sort_order || a.created_at.localeCompare(b.created_at));
+        });
+        return group;
+    };
+
+    const submitNewGroup = async () => {
+        const name = newGroupName.trim();
+        if (!name) return;
+        const created = await createGroup(name);
+        if (!created) return;
+        setNewGroupName('');
+        setCreatingGroup(false);
+    };
+
+    const startThreadRename = (item: Thread) => {
+        threadRenameDoneRef.current = false;
+        closeMenu();
+        setRenamingThreadId(item.id);
+        setRenameThreadTitle(item.title);
+    };
+
+    const finishThreadRename = async (item: Thread, cancel = false) => {
+        if (threadRenameDoneRef.current) return;
+        threadRenameDoneRef.current = true;
+        const title = renameThreadTitle.trim().slice(0, 160);
+        setRenamingThreadId(null);
+        setRenameThreadTitle('');
+        if (cancel || !title || title === item.title) return;
+        const result = await api(`${base}/threads/${enc(item.id)}`, { method: 'PATCH', body: { title } });
+        if (!result.ok) {
+            setNotice({ tone: 'error', text: errorCopy(errorCode(result)) });
+            return;
+        }
+        const updated = isRecord(result.body) ? parseThread(result.body.thread) : null;
+        if (updated) {
+            setThreads(prev => prev.map(entry => (entry.id === updated.id ? updated : entry)));
+            applyThread(updated);
+        } else {
+            void loadThreads();
+        }
+    };
+
+    const moveThreadToGroup = async (item: Thread, groupId: string | null) => {
+        closeMenu();
+        if (item.group_id === groupId) return;
+        const result = await api(`${base}/threads/${enc(item.id)}`, { method: 'PATCH', body: { groupId } });
+        if (!result.ok) {
+            setNotice({ tone: 'error', text: errorCopy(errorCode(result)) });
+            return;
+        }
+        const updated = isRecord(result.body) ? parseThread(result.body.thread) : null;
+        if (updated) {
+            setThreads(prev => prev.map(entry => (entry.id === updated.id ? updated : entry)));
+            applyThread(updated);
+        } else {
+            void loadThreads();
+        }
+    };
+
+    const createGroupForThread = async (item: Thread) => {
+        const name = menuNewGroupName.trim();
+        if (!name) return;
+        const created = await createGroup(name);
+        if (!created) return;
+        setMenuNewGroup(false);
+        setMenuNewGroupName('');
+        await moveThreadToGroup(item, created.id);
+    };
+
+    const startGroupRename = (group: ThreadGroup) => {
+        groupRenameDoneRef.current = false;
+        closeMenu();
+        setRenamingGroupId(group.id);
+        setRenameGroupName(group.name);
+    };
+
+    const finishGroupRename = async (group: ThreadGroup, cancel = false) => {
+        if (groupRenameDoneRef.current) return;
+        groupRenameDoneRef.current = true;
+        const name = renameGroupName.trim().slice(0, 60);
+        setRenamingGroupId(null);
+        setRenameGroupName('');
+        if (cancel || !name || name === group.name) return;
+        const result = await api(`${base}/groups/${enc(group.id)}`, { method: 'PATCH', body: { name } });
+        if (!result.ok) {
+            setNotice({ tone: 'error', text: errorCopy(errorCode(result)) });
+            return;
+        }
+        const updated = isRecord(result.body) ? parseGroup(result.body.group) : null;
+        if (updated) setGroups(prev => prev.map(entry => (entry.id === updated.id ? updated : entry)));
+        else void loadGroups();
+    };
+
+    const removeGroup = async (group: ThreadGroup) => {
+        closeMenu();
+        const result = await api(`${base}/groups/${enc(group.id)}`, { method: 'DELETE' });
+        if (!result.ok && result.status !== 404) {
+            setNotice({ tone: 'error', text: errorCopy(errorCode(result)) });
+            return;
+        }
+        setGroups(prev => prev.filter(entry => entry.id !== group.id));
+        if (renamingGroupId === group.id) {
+            setRenamingGroupId(null);
+            setRenameGroupName('');
+        }
+        setThreads(prev => prev.map(entry => (entry.group_id === group.id ? { ...entry, group_id: null } : entry)));
+        if (thread?.group_id === group.id) applyThread({ ...thread, group_id: null });
+    };
+
+    const copyThreadLink = async (item: Thread) => {
+        closeMenu();
+        const url = `${window.location.origin}/p/plugin.ai?thread=${item.id}`;
+        try {
+            await navigator.clipboard.writeText(url);
+            setNotice({ tone: 'ok', text: 'Link copied to clipboard.' });
+        } catch {
+            setNotice({ tone: 'error', text: 'Could not copy the link.' });
+        }
+    };
+
+    const openThreadMenu = (item: Thread, x: number, y: number) => {
+        setMenuNewGroup(false);
+        setMenuNewGroupName('');
+        setMenu({ kind: 'thread', threadId: item.id, x, y });
+    };
+
+    const openGroupMenu = (group: ThreadGroup, x: number, y: number) => {
+        setMenuNewGroup(false);
+        setMenuNewGroupName('');
+        setMenu({ kind: 'group', groupId: group.id, x, y });
+    };
+
+    const toggleCustomGroup = (id: string) => setCollapsedCustomGroups(prev => ({ ...prev, [id]: !prev[id] }));
 
     const send = (text: string) => {
         if (!text.trim() || busy) return;
@@ -3256,6 +3613,8 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
         const specialist = lookup(item.agent_id);
         const badge = delegationBadge(item.delegation_status, item.delegation_progress);
         const confirming = confirmDelete === item.id;
+        const renaming = renamingThreadId === item.id;
+        const menuOpen = menu?.kind === 'thread' && menu.threadId === item.id;
         const spriteState: AvatarState = child
             ? delegationAvatarState(item.delegation_status)
             : item.active_run_id ? 'working' : 'idle';
@@ -3264,6 +3623,11 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                 key={item.id}
                 data-thread-depth={depth}
                 className="sai-row"
+                onContextMenu={event => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    openThreadMenu(item, event.clientX, event.clientY);
+                }}
                 style={{
                     position: 'relative', display: 'flex', alignItems: 'center', gap: 2, minHeight: narrow ? 52 : 46, borderRadius: 9,
                     backgroundColor: active ? `${specialist.accentColor}18` : undefined,
@@ -3274,28 +3638,59 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                 <span aria-hidden="true" style={{ display: 'inline-flex', flexShrink: 0, marginLeft: child ? 6 : 6 }}>
                     <AgentAvatar agent={specialist} state={spriteState} size={child ? 22 : 26} />
                 </span>
-                <button
-                    type="button"
-                    onClick={() => pickThread(item)}
-                    aria-current={active ? 'true' : undefined}
-                    className="sai-row-btn"
-                    style={{
-                        flex: 1, minWidth: 0, minHeight: narrow ? 44 : undefined, display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 2,
-                        padding: child ? '6px 4px 6px 6px' : '7px 4px 7px 6px', background: 'transparent', border: 0,
-                        color: T.text, cursor: 'pointer', textAlign: 'left', borderRadius: 8,
-                    }}
-                >
-                    <span style={{ maxWidth: '100%', fontWeight: active ? 600 : 500, fontSize: child ? 12.5 : 13, lineHeight: '18px', color: T.text, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.title}</span>
-                    <span style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', overflowWrap: 'anywhere', fontSize: 11, lineHeight: '16px', color: T.muted, minWidth: 0 }}>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
-                            <span aria-hidden="true" style={{ width: 6, height: 6, borderRadius: '50%', background: specialist.accentColor, flexShrink: 0 }} />
-                            <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{specialist.displayName}</span>
+                {renaming ? (
+                    <div style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', padding: child ? '4px 4px 4px 6px' : '4px 4px 4px 6px' }}>
+                        <input
+                            type="text"
+                            autoFocus
+                            value={renameThreadTitle}
+                            maxLength={160}
+                            onChange={event => setRenameThreadTitle(event.target.value)}
+                            onFocus={event => event.currentTarget.select()}
+                            onKeyDown={event => {
+                                if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                    void finishThreadRename(item);
+                                } else if (event.key === 'Escape') {
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                    void finishThreadRename(item, true);
+                                }
+                            }}
+                            onBlur={() => { void finishThreadRename(item); }}
+                            aria-label="Thread title"
+                            style={{
+                                width: '100%', minWidth: 0, height: narrow ? 36 : 28, boxSizing: 'border-box', padding: '0 8px',
+                                background: T.bg, color: T.text, border: `1px solid ${T.borderHi}`, borderRadius: 7,
+                                fontSize: child ? 12.5 : 13, lineHeight: '18px', outline: 'none', fontFamily: 'inherit',
+                            }}
+                        />
+                    </div>
+                ) : (
+                    <button
+                        type="button"
+                        onClick={() => pickThread(item)}
+                        aria-current={active ? 'true' : undefined}
+                        className="sai-row-btn"
+                        style={{
+                            flex: 1, minWidth: 0, minHeight: narrow ? 44 : undefined, display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 2,
+                            padding: child ? '6px 4px 6px 6px' : '7px 4px 7px 6px', background: 'transparent', border: 0,
+                            color: T.text, cursor: 'pointer', textAlign: 'left', borderRadius: 8,
+                        }}
+                    >
+                        <span style={{ maxWidth: '100%', fontWeight: active ? 600 : 500, fontSize: child ? 12.5 : 13, lineHeight: '18px', color: T.text, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.title}</span>
+                        <span style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', overflowWrap: 'anywhere', fontSize: 11, lineHeight: '16px', color: T.muted, minWidth: 0 }}>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                                <span aria-hidden="true" style={{ width: 6, height: 6, borderRadius: '50%', background: specialist.accentColor, flexShrink: 0 }} />
+                                <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{specialist.displayName}</span>
+                            </span>
+                            {child || orphan ? <StatusPillSmall status={item.delegation_status} progress={item.delegation_progress} /> : null}
+                            {orphan ? <span style={{ padding: '0 6px', borderRadius: 999, border: `1px solid ${T.borderHi}`, color: T.dim, fontSize: 10.5, fontWeight: 600 }}>Delegated</span> : null}
+                            {item.active_run_id ? <span className="sai-pulse">writing…</span> : badge && child ? null : relativeTime(item.updated_at)}
                         </span>
-                        {child || orphan ? <StatusPillSmall status={item.delegation_status} progress={item.delegation_progress} /> : null}
-                        {orphan ? <span style={{ padding: '0 6px', borderRadius: 999, border: `1px solid ${T.borderHi}`, color: T.dim, fontSize: 10.5, fontWeight: 600 }}>Delegated</span> : null}
-                        {item.active_run_id ? <span className="sai-pulse">writing…</span> : badge && child ? null : relativeTime(item.updated_at)}
-                    </span>
-                </button>
+                    </button>
+                )}
                 {branchMeta && branchMeta.childCount > 0 ? (
                     <button
                         type="button"
@@ -3314,7 +3709,27 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                         {branchMeta.collapsed ? <span>{branchMeta.childCount}</span> : null}
                     </button>
                 ) : null}
-                <span className="sai-row-actions" data-visible={confirming ? 'true' : undefined} style={{ display: 'inline-flex', justifyContent: 'center', flexShrink: 0, minWidth: 28, paddingRight: 2 }}>
+                <span className="sai-row-actions" data-visible={confirming || menuOpen ? 'true' : undefined} style={{ display: 'inline-flex', justifyContent: 'center', flexShrink: 0, minWidth: 28, paddingRight: 2 }}>
+                    <button
+                        type="button"
+                        onClick={event => {
+                            event.stopPropagation();
+                            const rect = event.currentTarget.getBoundingClientRect();
+                            openThreadMenu(item, rect.right, rect.bottom);
+                        }}
+                        aria-haspopup="menu"
+                        aria-expanded={menuOpen || undefined}
+                        aria-label={`More actions for ${item.title}`}
+                        title="More actions"
+                        className="sai-icon-btn"
+                        style={{
+                            minWidth: 28, height: narrow ? 44 : 28, padding: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                            background: menuOpen ? 'rgba(255,255,255,.08)' : 'transparent', border: 0, borderRadius: 7,
+                            color: T.dim, cursor: 'pointer',
+                        }}
+                    >
+                        <Icon path={ICON.more} size={14} />
+                    </button>
                     <button
                         type="button"
                         onClick={() => void removeThread(item)}
@@ -3378,19 +3793,82 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
     const sidebar = (
         <>
             <div style={{ padding: '12px 12px 8px', display: 'flex', flexDirection: 'column', gap: 8, flexShrink: 0 }}>
-                <button
-                    type="button"
-                    className="sai-newchat"
-                    onClick={newThread}
-                    style={{
-                        width: '100%', height: narrow ? 44 : 40, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 7,
-                        borderRadius: 10, border: `1px solid ${agent.accentColor}40`, background: `${agent.accentColor}18`, color: T.text,
-                        fontSize: 13, lineHeight: '20px', fontWeight: 600, cursor: 'pointer',
-                        ...cssVars({ '--sai-newchat-hover': `${agent.accentColor}26` }),
-                    }}
-                >
-                    <Icon path={ICON.plus} size={16} /> New Chat
-                </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <button
+                        type="button"
+                        className="sai-newchat"
+                        onClick={newThread}
+                        style={{
+                            flex: 1, minWidth: 0, height: narrow ? 44 : 40, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 7,
+                            borderRadius: 10, border: `1px solid ${agent.accentColor}40`, background: `${agent.accentColor}18`, color: T.text,
+                            fontSize: 13, lineHeight: '20px', fontWeight: 600, cursor: 'pointer',
+                            ...cssVars({ '--sai-newchat-hover': `${agent.accentColor}26` }),
+                        }}
+                    >
+                        <Icon path={ICON.plus} size={16} /> New Chat
+                    </button>
+                    <button
+                        type="button"
+                        className="sai-icon-btn"
+                        onClick={() => {
+                            setCreatingGroup(prev => !prev);
+                            setNewGroupName('');
+                        }}
+                        aria-label="New group"
+                        aria-expanded={creatingGroup}
+                        title="New group"
+                        style={{
+                            width: narrow ? 44 : 40, height: narrow ? 44 : 40, flexShrink: 0, display: 'grid', placeItems: 'center',
+                            borderRadius: 10, border: `1px solid ${T.borderHi}`, background: T.panel, color: T.muted, cursor: 'pointer',
+                        }}
+                    >
+                        <Icon path={ICON.folderPlus} size={17} />
+                    </button>
+                </div>
+                {creatingGroup ? (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <input
+                            type="text"
+                            autoFocus
+                            value={newGroupName}
+                            maxLength={60}
+                            onChange={event => setNewGroupName(event.target.value)}
+                            onKeyDown={event => {
+                                if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                                    event.preventDefault();
+                                    void submitNewGroup();
+                                } else if (event.key === 'Escape') {
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                    setCreatingGroup(false);
+                                    setNewGroupName('');
+                                }
+                            }}
+                            aria-label="New group name"
+                            placeholder="Group name…"
+                            className="sai-search-input"
+                            style={{
+                                flex: 1, minWidth: 0, height: narrow ? 44 : 36, boxSizing: 'border-box', background: T.panel, color: T.text,
+                                border: `1px solid ${T.border}`, borderRadius: 9, padding: '0 10px', fontSize: 13, lineHeight: '18px', fontFamily: 'inherit',
+                            }}
+                        />
+                        <button
+                            type="button"
+                            className="sai-icon-btn"
+                            onClick={() => void submitNewGroup()}
+                            disabled={!newGroupName.trim()}
+                            aria-label="Create group"
+                            title="Create group"
+                            style={{
+                                width: narrow ? 44 : 36, height: narrow ? 44 : 36, flexShrink: 0, display: 'grid', placeItems: 'center', background: 'transparent',
+                                border: `1px solid ${T.border}`, borderRadius: 9, color: newGroupName.trim() ? T.text : T.dim,
+                                cursor: newGroupName.trim() ? 'pointer' : 'default',
+                            }}
+                        >
+                            <Icon path={ICON.check} size={15} />
+                        </button>
+                    </div>
+                ) : null}
                 <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
                     <span aria-hidden="true" style={{ position: 'absolute', left: 10, display: 'inline-flex', color: T.dim, pointerEvents: 'none' }}><Icon path={ICON.search} size={14} /></span>
                     <input
@@ -3450,13 +3928,108 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                 {listState === 'loading' ? <p style={{ padding: 12, margin: 0, fontSize: 13, color: T.muted }}>Loading conversations…</p> : null}
                 {listState === 'error' ? <p style={{ padding: 12, margin: 0, fontSize: 13, color: T.danger }}>{errorCopy('unavailable')}</p> : null}
                 {listState === 'ready' && threads.length === 0 ? <p style={{ padding: 12, margin: 0, fontSize: 13, color: T.muted }}>No conversations yet. Pick a character and say hello.</p> : null}
-                {listState === 'ready' && threads.length > 0 && search.trim().length > 0 && groupedTop.length === 0 ? (
+                {listState === 'ready' && threads.length > 0 && search.trim().length > 0 && visibleTree.top.length === 0 ? (
                     <div style={{ padding: '20px 10px', display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}>
                         <p style={{ margin: 0, fontSize: 13, color: T.muted }}>No chats found</p>
                         <button type="button" className="sai-footer-btn" onClick={clearSearch} style={{ padding: '4px 8px', borderRadius: 8, border: 0, background: 'transparent', color: '#7dd3fc', fontSize: 12, fontWeight: 500, cursor: 'pointer' }}>Clear search</button>
                     </div>
                 ) : null}
-                {groupedTop.map(group => {
+                {(search.trim().length > 0 ? sidebarGroups.custom.filter(entry => entry.entries.length > 0) : sidebarGroups.custom).map(({ group, entries }) => {
+                    const collapsed = search.trim().length === 0 && Boolean(collapsedCustomGroups[group.id]);
+                    const renamingGroup = renamingGroupId === group.id;
+                    return (
+                        <div key={group.id} style={{ marginTop: 8 }}>
+                            <div
+                                className="sai-group-header"
+                                onContextMenu={event => {
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                    if (!renamingGroup) openGroupMenu(group, event.clientX, event.clientY);
+                                }}
+                                style={{ display: 'flex', alignItems: 'center', gap: 2, borderRadius: 8, padding: '2px 2px 2px 0', marginBottom: 2 }}
+                            >
+                                {renamingGroup ? (
+                                    <div style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 6, padding: '2px 4px 2px 8px' }}>
+                                        <span aria-hidden="true" style={{ display: 'inline-flex', color: T.dim, flexShrink: 0 }}><Icon path={ICON.folder} size={14} /></span>
+                                        <input
+                                            type="text"
+                                            autoFocus
+                                            value={renameGroupName}
+                                            maxLength={60}
+                                            onChange={event => setRenameGroupName(event.target.value)}
+                                            onFocus={event => event.currentTarget.select()}
+                                            onKeyDown={event => {
+                                                if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                                                    event.preventDefault();
+                                                    event.stopPropagation();
+                                                    void finishGroupRename(group);
+                                                } else if (event.key === 'Escape') {
+                                                    event.preventDefault();
+                                                    event.stopPropagation();
+                                                    void finishGroupRename(group, true);
+                                                }
+                                            }}
+                                            onBlur={() => { void finishGroupRename(group); }}
+                                            aria-label="Group name"
+                                            placeholder="Group name…"
+                                            style={{
+                                                flex: 1, minWidth: 0, height: narrow ? 36 : 28, boxSizing: 'border-box', padding: '0 8px',
+                                                background: T.bg, color: T.text, border: `1px solid ${T.borderHi}`, borderRadius: 7,
+                                                fontSize: 12, lineHeight: '18px', outline: 'none', fontFamily: 'inherit', fontWeight: 600,
+                                            }}
+                                        />
+                                    </div>
+                                ) : (
+                                    <>
+                                        <button
+                                            type="button"
+                                            onClick={() => toggleCustomGroup(group.id)}
+                                            aria-expanded={!collapsed}
+                                            className="sai-footer-btn"
+                                            style={{
+                                                flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 5, minHeight: narrow ? 40 : 30,
+                                                padding: '4px 8px', background: 'transparent', border: 0, borderRadius: 7, fontSize: 11.5,
+                                                lineHeight: '16px', fontWeight: 600, color: T.muted, cursor: 'pointer', textAlign: 'left',
+                                            }}
+                                        >
+                                            <Icon path={collapsed ? ICON.chevronRight : ICON.chevronDown} size={12} />
+                                            <span aria-hidden="true" style={{ display: 'inline-flex', color: T.dim, flexShrink: 0 }}><Icon path={ICON.folder} size={14} /></span>
+                                            <span title={group.name} style={{ minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{group.name}</span>
+                                            <span style={{ marginLeft: 'auto', flexShrink: 0, fontSize: 10.5, fontWeight: 500, color: T.dim }}>{entries.length}</span>
+                                        </button>
+                                        <span className="sai-row-actions" style={{ display: 'inline-flex', flexShrink: 0, paddingRight: 2 }}>
+                                            <button
+                                                type="button"
+                                                className="sai-icon-btn"
+                                                onClick={event => {
+                                                    event.stopPropagation();
+                                                    const rect = event.currentTarget.getBoundingClientRect();
+                                                    openGroupMenu(group, rect.right, rect.bottom);
+                                                }}
+                                                aria-haspopup="menu"
+                                                aria-expanded={menu?.kind === 'group' && menu.groupId === group.id ? true : undefined}
+                                                aria-label={`Group options for ${group.name}`}
+                                                title="Group options"
+                                                style={{
+                                                    minWidth: 28, height: narrow ? 36 : 28, padding: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                                                    background: 'transparent', border: 0, borderRadius: 7, color: T.dim, cursor: 'pointer',
+                                                }}
+                                            >
+                                                <Icon path={ICON.more} size={14} />
+                                            </button>
+                                        </span>
+                                    </>
+                                )}
+                            </div>
+                            {collapsed ? null : entries.length > 0 ? (
+                                <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                                    {entries.map(entry => renderThreadBranch(entry.thread, 0, entry.orphan))}
+                                </ul>
+                            ) : null}
+                        </div>
+                    );
+                })}
+                {sidebarGroups.dated.map(group => {
                     const collapsed = search.trim().length === 0 && Boolean(collapsedGroups[group.label]);
                     return (
                         <div key={group.label}>
@@ -3510,6 +4083,121 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
             </div>
         </>
     );
+
+    const contextMenu = (() => {
+        if (!menu) return null;
+        if (menu.kind === 'group') {
+            const group = groups.find(entry => entry.id === menu.groupId);
+            if (!group) return null;
+            return (
+                <FloatingMenu x={menu.x} y={menu.y} label={`Group actions for ${group.name}`} resetKey={`group:${group.id}`}>
+                    <button type="button" role="menuitem" className="sai-menu-item" style={menuItemStyle} onClick={() => startGroupRename(group)}>
+                        <span style={{ width: 16, display: 'inline-flex', justifyContent: 'center', flexShrink: 0 }}><Icon path={ICON.edit} size={14} /></span>
+                        Rename group
+                    </button>
+                    <button type="button" role="menuitem" data-danger="true" className="sai-menu-item" style={menuItemStyle} onClick={() => void removeGroup(group)}>
+                        <span style={{ width: 16, display: 'inline-flex', justifyContent: 'center', flexShrink: 0 }}><Icon path={ICON.trash} size={14} /></span>
+                        Delete group
+                    </button>
+                </FloatingMenu>
+            );
+        }
+        const item = threads.find(entry => entry.id === menu.threadId);
+        if (!item) return null;
+        const isTopLevel = !item.parent_thread_id || !threads.some(entry => entry.id === item.parent_thread_id);
+        return (
+            <FloatingMenu
+                x={menu.x}
+                y={menu.y}
+                label={`Chat actions for ${item.title}`}
+                resetKey={`thread:${item.id}:${menuNewGroup ? 'input' : 'list'}:${groups.length}`}
+            >
+                <button type="button" role="menuitem" className="sai-menu-item" style={menuItemStyle} onClick={() => { closeMenu(); pickThread(item); }}>
+                    <span style={{ width: 16, display: 'inline-flex', justifyContent: 'center', flexShrink: 0 }}><Icon path={ICON.arrowUpRight} size={14} /></span>
+                    Open
+                </button>
+                <button type="button" role="menuitem" className="sai-menu-item" style={menuItemStyle} onClick={() => startThreadRename(item)}>
+                    <span style={{ width: 16, display: 'inline-flex', justifyContent: 'center', flexShrink: 0 }}><Icon path={ICON.edit} size={14} /></span>
+                    Rename
+                </button>
+                {isTopLevel ? (
+                    <>
+                        <div style={menuDividerStyle} />
+                        <div style={menuHeadingStyle}>Move to group</div>
+                        {groups.length === 0 && !menuNewGroup ? (
+                            <div style={{ padding: '4px 9px 5px 33px', fontSize: 12, lineHeight: '16px', color: T.dim }}>No groups yet</div>
+                        ) : null}
+                        {groups.map(group => {
+                            const current = item.group_id === group.id;
+                            return (
+                                <button
+                                    key={group.id}
+                                    type="button"
+                                    role="menuitemradio"
+                                    aria-checked={current}
+                                    className="sai-menu-item"
+                                    style={{ ...menuItemStyle, color: current ? T.text : T.muted }}
+                                    onClick={() => { void moveThreadToGroup(item, group.id); }}
+                                >
+                                    <span aria-hidden="true" style={{ width: 16, display: 'inline-flex', justifyContent: 'center', flexShrink: 0, color: current ? T.ok : 'transparent' }}>
+                                        <Icon path={ICON.check} size={14} />
+                                    </span>
+                                    <span style={{ minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{group.name}</span>
+                                </button>
+                            );
+                        })}
+                        {item.group_id ? (
+                            <button type="button" role="menuitem" className="sai-menu-item" style={menuItemStyle} onClick={() => { void moveThreadToGroup(item, null); }}>
+                                <span style={{ width: 16, display: 'inline-flex', justifyContent: 'center', flexShrink: 0, color: T.dim }}><Icon path={ICON.close} size={13} /></span>
+                                Remove from group
+                            </button>
+                        ) : null}
+                        {menuNewGroup ? (
+                            <div style={{ padding: '4px 4px 2px' }}>
+                                <input
+                                    type="text"
+                                    autoFocus
+                                    data-sai-menu-input="true"
+                                    value={menuNewGroupName}
+                                    maxLength={60}
+                                    onChange={event => setMenuNewGroupName(event.target.value)}
+                                    onKeyDown={event => {
+                                        event.stopPropagation();
+                                        if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                                            event.preventDefault();
+                                            void createGroupForThread(item);
+                                        } else if (event.key === 'Escape') {
+                                            event.preventDefault();
+                                            setMenuNewGroup(false);
+                                            setMenuNewGroupName('');
+                                        }
+                                    }}
+                                    aria-label="New group name"
+                                    placeholder="Group name…"
+                                    style={menuInputStyle}
+                                />
+                            </div>
+                        ) : (
+                            <button type="button" role="menuitem" className="sai-menu-item" style={menuItemStyle} onClick={() => { setMenuNewGroup(true); setMenuNewGroupName(''); }}>
+                                <span aria-hidden="true" style={{ width: 16, flexShrink: 0 }} />
+                                + New group…
+                            </button>
+                        )}
+                    </>
+                ) : null}
+                <div style={menuDividerStyle} />
+                <button type="button" role="menuitem" className="sai-menu-item" style={menuItemStyle} onClick={() => { void copyThreadLink(item); }}>
+                    <span style={{ width: 16, display: 'inline-flex', justifyContent: 'center', flexShrink: 0 }}><Icon path={ICON.link} size={14} /></span>
+                    Copy link
+                </button>
+                <div style={menuDividerStyle} />
+                <button type="button" role="menuitem" data-danger="true" className="sai-menu-item" style={menuItemStyle} onClick={() => { closeMenu(); void deleteThreadNow(item); }}>
+                    <span style={{ width: 16, display: 'inline-flex', justifyContent: 'center', flexShrink: 0 }}><Icon path={ICON.trash} size={14} /></span>
+                    Delete
+                </button>
+            </FloatingMenu>
+        );
+    })();
 
     return (
         <div
@@ -3658,6 +4346,8 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                     </div>
                 </div>
             </main>
+
+            {contextMenu}
 
             {settingsOpen && config ? (
                 <SettingsModal
