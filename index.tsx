@@ -1122,6 +1122,10 @@ const GLOBAL_CSS = `
 .sai-md hr{border:0;border-top:1px solid rgba(255,255,255,.1);margin:1.25em 0}
 .sai-md a{color:#7dd3fc;text-decoration:underline;text-underline-offset:3px}
 .sai-md a:hover{color:#bae6fd}
+#main-content:has([data-plugin-page-host="plugin.ai"]){height:100dvh;overflow:hidden;padding:12px!important;box-sizing:border-box}
+#main-content:has([data-plugin-page-host="plugin.ai"]) [data-plugin-page-host="plugin.ai"]{max-width:none;height:100%;margin:0}
+#main-content:has([data-plugin-page-host="plugin.ai"]) astro-island,#main-content:has([data-plugin-page-host="plugin.ai"]) [data-plugin-runtime-page="plugin.ai"]{display:block;height:100%}
+@media (max-width: 767px){#main-content:has([data-plugin-page-host="plugin.ai"]){padding:3.75rem 8px 8px!important}}
 `;
 const GlobalStyle = () => <style>{GLOBAL_CSS}</style>;
 
@@ -3452,8 +3456,8 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                 color: T.text, position: 'relative', display: 'grid',
                 gridTemplateColumns: narrow ? 'minmax(0,1fr)' : '264px minmax(0,1fr)', gap: 0,
                 gridTemplateRows: 'minmax(0,1fr)', minWidth: 0, minHeight: 0,
-                // Reserve only the host's page padding (and mobile top bar when narrow) so the workspace fills the viewport.
-                height: narrow ? 'max(28rem, calc(100dvh - 5.5rem))' : 'calc(100dvh - 4rem)',
+                // Fill the full host workspace height without triggering an outer page scrollbar.
+                height: '100%',
                 overflow: 'hidden', background: T.bg, border: `1px solid ${T.border}`, borderRadius: 16, boxSizing: 'border-box',
             }}
         >
