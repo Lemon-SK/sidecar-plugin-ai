@@ -1164,6 +1164,8 @@ const ICON = {
     plus: 'M12 5v14M5 12h14',
     search: 'M21 21l-4.35-4.35M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z',
     check: 'M20 6 9 17l-5-5',
+    chevronDown: 'M6 9l6 6 6-6',
+    chevronRight: 'M9 6l6 6-6 6',
     trash: 'M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6',
     gear: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z',
     stop: 'M6 6h12v12H6z',
@@ -3013,6 +3015,8 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
     const [settingsOpen, setSettingsOpen] = useState(false);
     const [importing, setImporting] = useState(false);
     const [search, setSearch] = useState('');
+    const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+    const [collapsedBranches, setCollapsedBranches] = useState<Record<string, boolean>>({});
     const [drawerOpen, setDrawerOpen] = useState(false);
     const searchRef = useRef<HTMLInputElement | null>(null);
     const drawerRef = useRef<HTMLElement | null>(null);
@@ -3243,25 +3247,33 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
         void conversation.send(text, { agentId, includeContext: flags });
     };
 
-    const renderRow = (item: Thread, depth: number, orphan: boolean) => {
+    const toggleGroup = (label: string) => setCollapsedGroups(prev => ({ ...prev, [label]: !prev[label] }));
+    const toggleBranch = (id: string) => setCollapsedBranches(prev => ({ ...prev, [id]: !prev[id] }));
+
+    const renderRow = (item: Thread, depth: number, orphan: boolean, branchMeta?: { childCount: number; collapsed: boolean }) => {
         const child = depth > 0;
         const active = item.id === thread?.id;
         const specialist = lookup(item.agent_id);
         const badge = delegationBadge(item.delegation_status, item.delegation_progress);
         const confirming = confirmDelete === item.id;
+        const spriteState: AvatarState = child
+            ? delegationAvatarState(item.delegation_status)
+            : item.active_run_id ? 'working' : 'idle';
         return (
             <li
                 key={item.id}
                 data-thread-depth={depth}
                 className="sai-row"
                 style={{
-                    position: 'relative', display: 'flex', alignItems: 'center', gap: 2, minHeight: narrow ? 52 : 48, borderRadius: 9,
+                    position: 'relative', display: 'flex', alignItems: 'center', gap: 2, minHeight: narrow ? 52 : 46, borderRadius: 9,
                     backgroundColor: active ? `${specialist.accentColor}18` : undefined,
                     boxShadow: active ? `inset 2px 0 0 ${specialist.accentColor}` : undefined,
                     ...(child ? { marginLeft: Math.min(12 * depth, 12 * MAX_TREE_DEPTH), borderLeft: `1px solid ${T.borderHi}` } : {}),
                 }}
             >
-                {child ? <span aria-hidden="true" style={{ display: 'inline-flex', flexShrink: 0, marginLeft: 4 }}><AgentAvatar agent={specialist} state={delegationAvatarState(item.delegation_status)} size={22} /></span> : null}
+                <span aria-hidden="true" style={{ display: 'inline-flex', flexShrink: 0, marginLeft: child ? 6 : 6 }}>
+                    <AgentAvatar agent={specialist} state={spriteState} size={child ? 22 : 26} />
+                </span>
                 <button
                     type="button"
                     onClick={() => pickThread(item)}
@@ -3269,7 +3281,7 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                     className="sai-row-btn"
                     style={{
                         flex: 1, minWidth: 0, minHeight: narrow ? 44 : undefined, display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 2,
-                        padding: child ? '6px 4px 6px 6px' : '7px 4px 7px 10px', background: 'transparent', border: 0,
+                        padding: child ? '6px 4px 6px 6px' : '7px 4px 7px 6px', background: 'transparent', border: 0,
                         color: T.text, cursor: 'pointer', textAlign: 'left', borderRadius: 8,
                     }}
                 >
@@ -3284,6 +3296,24 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                         {item.active_run_id ? <span className="sai-pulse">writing…</span> : badge && child ? null : relativeTime(item.updated_at)}
                     </span>
                 </button>
+                {branchMeta && branchMeta.childCount > 0 ? (
+                    <button
+                        type="button"
+                        onClick={() => toggleBranch(item.id)}
+                        aria-expanded={!branchMeta.collapsed}
+                        aria-label={branchMeta.collapsed ? `Expand ${branchMeta.childCount} delegated thread${branchMeta.childCount === 1 ? '' : 's'}` : `Collapse delegated threads`}
+                        title={branchMeta.collapsed ? `Show ${branchMeta.childCount} delegated` : 'Hide delegated'}
+                        className="sai-icon-btn"
+                        style={{
+                            display: 'inline-flex', alignItems: 'center', gap: 2, height: 24, padding: '0 5px', flexShrink: 0,
+                            background: branchMeta.collapsed ? 'rgba(255,255,255,.06)' : 'transparent', border: 0, borderRadius: 6,
+                            color: T.muted, cursor: 'pointer', fontSize: 10.5, fontWeight: 600,
+                        }}
+                    >
+                        <Icon path={branchMeta.collapsed ? ICON.chevronRight : ICON.chevronDown} size={12} />
+                        {branchMeta.collapsed ? <span>{branchMeta.childCount}</span> : null}
+                    </button>
+                ) : null}
                 <span className="sai-row-actions" data-visible={confirming ? 'true' : undefined} style={{ display: 'inline-flex', justifyContent: 'center', flexShrink: 0, minWidth: 28, paddingRight: 2 }}>
                     <button
                         type="button"
@@ -3309,6 +3339,19 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
         if (visited.has(item.id)) return null;
         visited.add(item.id);
         const descendants = visibleTree.kids.get(item.id) ?? [];
+        const searching = search.trim().length > 0;
+        const isGroupRoot = depth === 0 && descendants.length > 0;
+        const collapsed = isGroupRoot && !searching && Boolean(collapsedBranches[item.id]);
+        if (isGroupRoot) {
+            return (
+                <li key={item.id} style={{ listStyle: 'none', margin: '2px 0', padding: 3, borderRadius: 11, background: 'rgba(255,255,255,.025)', border: `1px solid ${T.hairline}` }}>
+                    <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        {renderRow(item, depth, orphan, { childCount: descendants.length, collapsed })}
+                        {collapsed ? null : descendants.map(kid => renderThreadBranch(kid, depth + 1, false, visited))}
+                    </ul>
+                </li>
+            );
+        }
         return (
             <Fragment key={item.id}>
                 {renderRow(item, depth, orphan)}
@@ -3413,14 +3456,33 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                         <button type="button" className="sai-footer-btn" onClick={clearSearch} style={{ padding: '4px 8px', borderRadius: 8, border: 0, background: 'transparent', color: '#7dd3fc', fontSize: 12, fontWeight: 500, cursor: 'pointer' }}>Clear search</button>
                     </div>
                 ) : null}
-                {groupedTop.map(group => (
-                    <div key={group.label}>
-                        <div style={{ padding: '16px 10px 6px', fontSize: 11, lineHeight: '16px', fontWeight: 600, color: T.muted }}>{group.label}</div>
-                        <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
-                            {group.entries.map(entry => renderThreadBranch(entry.thread, 0, entry.orphan))}
-                        </ul>
-                    </div>
-                ))}
+                {groupedTop.map(group => {
+                    const collapsed = search.trim().length === 0 && Boolean(collapsedGroups[group.label]);
+                    return (
+                        <div key={group.label}>
+                            <button
+                                type="button"
+                                onClick={() => toggleGroup(group.label)}
+                                aria-expanded={!collapsed}
+                                className="sai-footer-btn"
+                                style={{
+                                    width: '100%', display: 'flex', alignItems: 'center', gap: 5, marginTop: 10, marginBottom: 4, padding: '4px 8px',
+                                    background: 'transparent', border: 0, borderRadius: 7, fontSize: 11, lineHeight: '16px', fontWeight: 600,
+                                    color: T.muted, cursor: 'pointer', textAlign: 'left',
+                                }}
+                            >
+                                <Icon path={collapsed ? ICON.chevronRight : ICON.chevronDown} size={12} />
+                                <span>{group.label}</span>
+                                <span style={{ marginLeft: 'auto', fontSize: 10.5, fontWeight: 500, color: T.dim }}>{group.entries.length}</span>
+                            </button>
+                            {collapsed ? null : (
+                                <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                                    {group.entries.map(entry => renderThreadBranch(entry.thread, 0, entry.orphan))}
+                                </ul>
+                            )}
+                        </div>
+                    );
+                })}
             </div>
             <div style={{ flexShrink: 0, padding: 12, display: 'flex', flexDirection: 'column', gap: 8, borderTop: `1px solid ${T.border}` }}>
                 <div style={{ display: 'flex', alignItems: 'center', minWidth: 0 }}><StatusPill status={status} loading={loading} /></div>
