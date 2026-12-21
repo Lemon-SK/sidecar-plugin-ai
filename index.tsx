@@ -1624,13 +1624,15 @@ const Composer = ({ value, onChange, onSend, onCancel, phase, accent, placeholde
             </button>
         );
     };
+    const compactInline = compact && !(flags && onFlags);
     return (
         <div
             className="sai-composer"
             data-compact={compact ? 'true' : undefined}
             style={{
-                display: 'flex', flexDirection: 'column', background: T.card, border: `1px solid ${T.borderHi}`,
-                borderRadius: compact ? 14 : 20, padding: compact ? 10 : '14px 14px 10px', boxSizing: 'border-box',
+                display: 'flex', flexDirection: compactInline ? 'row' : 'column', alignItems: compactInline ? 'flex-end' : undefined, gap: compactInline ? 8 : 0,
+                background: T.card, border: `1px solid ${T.borderHi}`,
+                borderRadius: compact ? 14 : 20, padding: compact ? '8px 8px 8px 12px' : '14px 14px 10px', boxSizing: 'border-box',
                 boxShadow: compact ? '0 8px 22px rgba(0,0,0,.28)' : '0 10px 28px rgba(0,0,0,.32)',
                 ...cssVars({ '--sai-accent-border': `${accent}80`, '--sai-accent-glow': `${accent}22` }),
             }}
@@ -1653,13 +1655,13 @@ const Composer = ({ value, onChange, onSend, onCancel, phase, accent, placeholde
                 }}
                 className="sai-scroll"
                 style={{
-                    width: '100%', boxSizing: 'border-box', background: 'transparent', color: T.text, border: 0, outline: 'none',
-                    resize: 'none', padding: 0, margin: 0, fontFamily: 'inherit', minHeight: 34,
+                    width: '100%', flex: compactInline ? 1 : undefined, minWidth: 0, boxSizing: 'border-box', background: 'transparent', color: T.text, border: 0, outline: 'none',
+                    resize: 'none', padding: compactInline ? '4px 0' : 0, margin: 0, fontFamily: 'inherit', minHeight: compactInline ? 24 : 34,
                     maxHeight: compact ? 100 : 'min(200px, 30dvh)', overflowY: 'hidden', display: 'block',
                 }}
             />
             <span id={helpId} className="sai-sr-only">Press Enter to send, Shift+Enter for a new line.</span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 10, minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: compactInline ? 0 : 10, minWidth: 0, flexShrink: compactInline ? 0 : undefined }}>
                 {flags && onFlags ? (
                     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, minWidth: 0 }}>
                         {flagButton('tickets', 'Tickets')}
@@ -1869,10 +1871,13 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
                         borderRadius: 18, boxShadow: '0 24px 60px rgba(0,0,0,.55)', overflow: 'hidden',
                     }}
                 >
-                    <header style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 12px', borderBottom: `1px solid ${T.border}`, background: `linear-gradient(135deg, ${agent.accentColor}22, transparent)` }}>
+                    <header style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 12px', borderBottom: `1px solid ${T.border}`, background: T.panel }}>
                         <AgentAvatar agent={agent} state={avatarState} size={44} />
                         <div style={{ minWidth: 0, flex: 1 }}>
-                            <div style={{ fontWeight: 600, fontSize: 15, display: 'flex', alignItems: 'center', gap: 5, overflowWrap: 'anywhere' }}>{agent.displayName} <ModelBadge model={agent.model} /></div>
+                            <div style={{ fontWeight: 600, fontSize: 15, display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                                <span style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>{agent.displayName}</span>
+                                <ModelBadge model={agent.model} />
+                            </div>
                             <div style={{ fontSize: 11.5, color: T.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{agent.role}</div>
                         </div>
                         <button type="button" className="sai-icon-btn" onClick={newChat} aria-label="New chat" title="New chat" style={{ width: 32, height: 32, flexShrink: 0, display: 'grid', placeItems: 'center', background: 'transparent', border: 0, borderRadius: 8, color: T.muted, cursor: 'pointer', padding: 0 }}><Icon path={ICON.plus} /></button>
@@ -1959,10 +1964,10 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
                 aria-expanded={open} className="sai-touch"
                 style={{
                     position: 'fixed', right: 16, bottom: 16, zIndex: 70, display: 'flex', alignItems: 'center', gap: 8, padding: '5px 16px 5px 6px', maxWidth: 'calc(100vw - 32px)', cursor: 'pointer',
-                    background: `linear-gradient(115deg, ${agent.accentColor}33, transparent 75%), ${T.card}`, color: T.text, border: `1px solid ${agent.accentColor}99`, borderRadius: 999, boxShadow: `0 8px 24px rgba(0,0,0,.45), 0 0 0 3px ${agent.accentColor}1f`,
+                    background: T.card, color: T.text, border: `1px solid ${agent.accentColor}99`, borderRadius: 999, boxShadow: '0 8px 24px rgba(0,0,0,.45)',
                 }}
             >
-                <AgentAvatar preload agent={agent} state={avatarState} size={64} style={{ borderRadius: '50%', boxShadow: `0 0 0 1px ${agent.accentColor}66` }} />
+                <AgentAvatar preload agent={agent} state={avatarState} size={64} />
                 <span style={{ display: 'grid', justifyItems: 'start', gap: 3, minWidth: 0 }}>
                     <span style={{ maxWidth: '100%', whiteSpace: 'nowrap', textOverflow: 'ellipsis', overflow: 'hidden', fontSize: 13.5, fontWeight: 600 }}>{agent.displayName}</span>
                     {avatarState === 'working' || avatarState === 'thinking' ? <Presence label={presence} accent={agent.accentColor} /> : null}
