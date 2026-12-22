@@ -20,7 +20,7 @@
  * host's permission gate. No key or signing secret ever reaches this file.
  */
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
+import type { CSSProperties, Dispatch, DragEvent as ReactDragEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode, SetStateAction } from 'react';
 
 /* -------------------------------------------------------------------------- */
 /* Characters (dynamic: stored by the plugin server, none are bundled)        */
@@ -2469,13 +2469,15 @@ type ComposerProps = {
     placeholder: string;
     flags?: ContextFlags;
     onFlags?: (flags: ContextFlags) => void;
+    onFiles?: (files: File[]) => void;
     compact?: boolean;
 };
 
-const Composer = ({ value, onChange, onSend, onCancel, phase, accent, placeholder, flags, onFlags, compact = false }: ComposerProps) => {
+const Composer = ({ value, onChange, onSend, onCancel, phase, accent, placeholder, flags, onFlags, onFiles, compact = false }: ComposerProps) => {
     const busy = phase === 'running' || phase === 'sending';
     const disabled = phase === 'loading';
     const areaRef = useRef<HTMLTextAreaElement | null>(null);
+    const fileRef = useRef<HTMLInputElement | null>(null);
     const helpId = useId();
     // Grow with the controlled value (including after send / reset), capped for long drafts.
     useEffect(() => {
@@ -2535,6 +2537,14 @@ const Composer = ({ value, onChange, onSend, onCancel, phase, accent, placeholde
                 aria-label="Message"
                 aria-describedby={helpId}
                 onChange={event => onChange(event.target.value)}
+                onPaste={event => {
+                    if (!onFiles) return;
+                    const pasted = event.clipboardData?.files;
+                    if (pasted && pasted.length > 0) {
+                        event.preventDefault();
+                        onFiles(Array.from(pasted));
+                    }
+                }}
                 onKeyDown={event => {
                     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                         event.preventDefault();
@@ -2557,7 +2567,38 @@ const Composer = ({ value, onChange, onSend, onCancel, phase, accent, placeholde
                         {flagButton('contacts', 'Contacts')}
                     </div>
                 ) : null}
-                <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', flexShrink: 0 }}>
+                <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                    {onFiles ? (
+                        <>
+                            <input
+                                ref={fileRef}
+                                type="file"
+                                multiple
+                                tabIndex={-1}
+                                aria-hidden="true"
+                                style={{ display: 'none' }}
+                                onChange={event => {
+                                    const picked = Array.from(event.target.files ?? []);
+                                    event.target.value = '';
+                                    if (picked.length > 0) onFiles(picked);
+                                }}
+                            />
+                            <button
+                                type="button"
+                                className="sai-icon-btn"
+                                onClick={() => fileRef.current?.click()}
+                                disabled={disabled}
+                                aria-label="Attach files"
+                                title="Attach files (or drag & drop)"
+                                style={{
+                                    width: compact ? 30 : 32, height: compact ? 30 : 32, padding: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                                    background: 'transparent', border: 0, borderRadius: 9, color: T.muted, cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.5 : 1,
+                                }}
+                            >
+                                <Icon path={ICON.paperclip} size={compact ? 15 : 16} />
+                            </button>
+                        </>
+                    ) : null}
                     {busy ? (
                         <button
                             type="button"
@@ -2681,6 +2722,7 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
     const [open, setOpen] = useState(false);
     const [chosenId, setChosenId] = useState<AgentId>(() => store.get(AGENT_KEY) ?? FALLBACK_ID);
     const [draft, setDraft] = useState('');
+    const [notice, setNotice] = useState<UploadNotice | null>(null);
     const [usePage, setUsePage] = useState(true);
     const { status, loading, refresh } = useStatus(base);
     const { roster, lookup } = useAgents(base);
@@ -2693,6 +2735,16 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
     const pageContext = useMemo(() => parsePageContext(currentPath), [currentPath]);
     const configured = status ? status.mode !== 'unconfigured' : null;
     const { avatarState, presence } = companionPresence(conversation, configured);
+    const uploads = useFileUploads({
+        base,
+        sandboxAvailable: status?.sandboxAvailable === true,
+        agentId,
+        thread,
+        openThread,
+        applyThread,
+        setDraft,
+        setNotice,
+    });
 
     // Restore this character's quick thread the first time the panel opens and whenever the character changes.
     useEffect(() => {
@@ -2746,6 +2798,7 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
                 <section
                     className="sai-drawer sai-app"
                     aria-label="Sidecar AI"
+                    {...uploads.dragHandlers}
                     onKeyDown={event => {
                         if (event.key !== 'Escape' || event.defaultPrevented) return;
                         event.stopPropagation();
@@ -2759,6 +2812,7 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
                         borderRadius: 18, boxShadow: '0 24px 60px rgba(0,0,0,.55)', overflow: 'hidden',
                     }}
                 >
+                    {uploads.dragActive ? <DropOverlay accent={agent.accentColor} inset={6} /> : null}
                     <header style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 12px', borderBottom: `1px solid ${T.border}`, background: T.panel }}>
                         <AgentAvatar agent={agent} state={avatarState} size={44} />
                         <div style={{ minWidth: 0, flex: 1 }}>
@@ -2833,7 +2887,13 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
                     </div>
 
                     <div style={{ padding: '4px 12px 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        {notice ? (
+                            <div role="status" style={{ padding: '7px 10px', borderRadius: 10, fontSize: 12.5, lineHeight: 1.4, border: `1px solid ${notice.tone === 'ok' ? '#064e3b' : '#7f1d1d99'}`, background: notice.tone === 'ok' ? '#022c2299' : '#450a0a66', color: notice.tone === 'ok' ? '#6ee7b7' : '#fca5a5' }}>
+                                {notice.text}
+                            </div>
+                        ) : null}
                         {conversation.error ? <ErrorBanner code={conversation.error} onClose={() => conversation.setError(null)} /> : null}
+                        <UploadChipBar items={uploads.uploads} onRemove={uploads.removeUpload} />
                         <Composer
                             compact
                             value={draft}
@@ -2843,6 +2903,7 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
                             phase={conversation.phase}
                             accent={agent.accentColor}
                             placeholder={`Message ${agent.displayName}…`}
+                            onFiles={files => { void uploads.uploadFiles(files); }}
                         />
                         <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
                             <a href={PAGE_HREF} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: '#7dd3fc', textDecoration: 'none' }}>
@@ -3933,6 +3994,337 @@ const readFileAsBase64 = (file: File): Promise<string> => new Promise((resolve, 
     reader.readAsDataURL(file);
 });
 
+/* ---- Chat file uploads (drag & drop, attach button, paste) ---- */
+
+const MAX_CHAT_UPLOAD_BYTES = 50 * 1024 * 1024;
+const MAX_TEXT_UPLOAD_BYTES = 64 * 1024;
+const TEXT_UPLOAD_EXTENSIONS = ['txt', 'md', 'csv', 'json', 'log', 'xml', 'yaml', 'yml', 'ts', 'tsx', 'js', 'jsx', 'py', 'sh', 'ps1', 'sql', 'ini', 'conf'];
+
+type UploadNotice = { tone: 'ok' | 'error'; text: string };
+
+type UploadChipItem = {
+    id: string;
+    name: string;
+    size: number;
+    status: 'uploading' | 'uploaded' | 'error';
+    path?: string;
+    message?: string;
+};
+
+const textUploadKindOf = (name: string): { text: true; lang: string } | { text: false } => {
+    const lower = name.toLowerCase();
+    if (lower.endsWith('.env.example')) return { text: true, lang: 'env' };
+    const dot = lower.lastIndexOf('.');
+    const ext = dot > 0 ? lower.slice(dot + 1) : '';
+    return TEXT_UPLOAD_EXTENSIONS.includes(ext) ? { text: true, lang: ext } : { text: false };
+};
+
+const fencedTextBlock = (name: string, text: string): string => {
+    const kind = textUploadKindOf(name);
+    const lang = kind.text ? kind.lang : '';
+    const body = text.replace(/\r\n?/g, '\n').replace(/\n+$/, '');
+    const fence = body.includes('```') ? '````' : '```';
+    return `${fence}${lang}\n${body}\n${fence}`;
+};
+
+const DropOverlay = ({ accent, inset = 8 }: { accent: string; inset?: number }) => (
+    <div
+        role="status"
+        aria-live="polite"
+        style={{
+            position: 'absolute', inset, zIndex: 30, pointerEvents: 'none', display: 'flex', flexDirection: 'column',
+            alignItems: 'center', justifyContent: 'center', gap: 10, padding: 16, borderRadius: 16,
+            border: `2px dashed ${accent}`, background: 'rgba(9,9,11,.78)', backdropFilter: 'blur(2px)',
+            color: T.text, textAlign: 'center', boxSizing: 'border-box',
+        }}
+    >
+        <span aria-hidden="true" style={{ width: 48, height: 48, borderRadius: 14, display: 'grid', placeItems: 'center', border: `1px solid ${accent}66`, background: `${accent}22`, color: accent }}>
+            <Icon path={ICON.upload} size={22} />
+        </span>
+        <span style={{ fontSize: 14, fontWeight: 600, lineHeight: '20px' }}>Drop files to upload to workspace</span>
+    </div>
+);
+
+const UploadChipBar = ({ items, onRemove }: { items: readonly UploadChipItem[]; onRemove: (id: string) => void }) => {
+    if (items.length === 0) return null;
+    return (
+        <div aria-label="Attached files" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, minWidth: 0 }}>
+            {items.map(item => (
+                <div
+                    key={item.id}
+                    style={{
+                        display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%', minWidth: 0,
+                        padding: '5px 5px 5px 9px', borderRadius: 10, boxSizing: 'border-box',
+                        border: `1px solid ${item.status === 'error' ? '#7f1d1d99' : T.borderHi}`,
+                        background: T.panel, color: T.text, fontSize: 11.5, lineHeight: '16px',
+                    }}
+                >
+                    {item.status === 'uploading' ? (
+                        <span className="sai-spin" aria-hidden="true" style={{ width: 11, height: 11, borderRadius: '50%', border: '1.5px solid #7dd3fc', borderTopColor: 'transparent', flexShrink: 0 }} />
+                    ) : (
+                        <span aria-hidden="true" style={{ display: 'inline-flex', flexShrink: 0, color: item.status === 'error' ? '#fca5a5' : T.ok }}>
+                            <Icon path={item.status === 'error' ? ICON.close : ICON.check} size={12} />
+                        </span>
+                    )}
+                    <span title={item.name} style={{ fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: 220, minWidth: 0 }}>{item.name}</span>
+                    <span style={{ color: T.dim, flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}>{formatBytes(item.size)}</span>
+                    <span
+                        title={item.status === 'uploaded' ? item.path : item.message}
+                        style={{ color: item.status === 'error' ? '#fca5a5' : T.muted, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                    >
+                        {item.status === 'uploading' ? 'Uploading…' : item.status === 'uploaded' ? `Uploaded to ${item.path ?? '/workspace/uploads/'}` : item.message ?? 'Upload failed'}
+                    </span>
+                    <button
+                        type="button"
+                        onClick={() => onRemove(item.id)}
+                        aria-label={`Dismiss ${item.name}`}
+                        title="Dismiss"
+                        className="sai-icon-btn"
+                        style={{ width: 20, height: 20, flexShrink: 0, display: 'grid', placeItems: 'center', padding: 0, background: 'transparent', border: 0, borderRadius: 999, color: T.muted, cursor: 'pointer' }}
+                    >
+                        <Icon path={ICON.close} size={11} />
+                    </button>
+                </div>
+            ))}
+        </div>
+    );
+};
+
+type UseFileUploadsOptions = {
+    base: string;
+    sandboxAvailable: boolean;
+    agentId: AgentId;
+    thread: Thread | null;
+    groupId?: string | null;
+    openThread: (id: string) => Promise<boolean>;
+    applyThread: (thread: Thread) => void;
+    onThreadUpdated?: (thread: Thread) => void;
+    onPendingGroupConsumed?: () => void;
+    onUploaded?: () => void;
+    setDraft: Dispatch<SetStateAction<string>>;
+    setNotice: Dispatch<SetStateAction<UploadNotice | null>>;
+};
+
+const useFileUploads = ({
+    base, sandboxAvailable, agentId, thread, groupId = null, openThread, applyThread,
+    onThreadUpdated, onPendingGroupConsumed, onUploaded, setDraft, setNotice,
+}: UseFileUploadsOptions) => {
+    const [uploads, setUploads] = useState<UploadChipItem[]>([]);
+    const [dragActive, setDragActive] = useState(false);
+    const dragDepthRef = useRef(0);
+    const uploadSeq = useRef(0);
+    const uploadThreadRef = useRef<string | null>(null);
+    const creatingRef = useRef<Promise<Thread | null> | null>(null);
+    const threadId = thread?.id ?? null;
+
+    // Chips belong to the conversation they were uploaded into: clear them when the user switches or resets threads.
+    useEffect(() => {
+        if (threadId !== uploadThreadRef.current) {
+            uploadThreadRef.current = threadId;
+            setUploads([]);
+        }
+    }, [threadId]);
+
+    // A drag that ends outside the target (cancelled, dropped elsewhere, left the window) must never leave the overlay stuck.
+    useEffect(() => {
+        const reset = () => { dragDepthRef.current = 0; setDragActive(false); };
+        window.addEventListener('dragend', reset);
+        window.addEventListener('drop', reset);
+        return () => {
+            window.removeEventListener('dragend', reset);
+            window.removeEventListener('drop', reset);
+        };
+    }, []);
+
+    const removeUpload = useCallback((id: string) => {
+        setUploads(current => current.filter(item => item.id !== id));
+    }, []);
+
+    const uploadFiles = useCallback(async (files: File[]) => {
+        if (files.length === 0) return;
+        setNotice(null);
+
+        if (sandboxAvailable) {
+            const errors: string[] = [];
+            const valid: File[] = [];
+            for (const file of files) {
+                if (file.size > MAX_CHAT_UPLOAD_BYTES) {
+                    errors.push(`${file.name || 'That file'} is larger than 50 MB and was not uploaded.`);
+                } else {
+                    valid.push(file);
+                }
+            }
+            if (valid.length === 0) {
+                setNotice({ tone: 'error', text: errors.join(' ') });
+                return;
+            }
+
+            const pairs = valid.map(file => ({
+                file,
+                item: {
+                    id: `upload-${Date.now()}-${++uploadSeq.current}`,
+                    name: file.name || 'file',
+                    size: file.size,
+                    status: 'uploading' as const,
+                },
+            }));
+            const ids = new Set(pairs.map(pair => pair.item.id));
+            setUploads(current => [...current, ...pairs.map(pair => pair.item)]);
+            const failAll = (message: string) => {
+                setUploads(current => current.map(entry => (ids.has(entry.id) && entry.status === 'uploading' ? { ...entry, status: 'error' as const, message } : entry)));
+            };
+
+            let currentThread = thread;
+            if (!currentThread) {
+                // Share one in-flight creation so several drops before the thread state updates never create duplicate threads.
+                if (!creatingRef.current) {
+                    creatingRef.current = (async (): Promise<Thread | null> => {
+                        const created = await api(`${base}/threads`, {
+                            method: 'POST',
+                            body: {
+                                agentId,
+                                ...(groupId ? { groupId } : {}),
+                            },
+                        });
+                        const createdThread = created.ok && isRecord(created.body) ? parseThread(created.body.item) : null;
+                        if (!createdThread) {
+                            setNotice({ tone: 'error', text: `Could not create a conversation for upload: ${errorCopy(errorCode(created))}` });
+                            return null;
+                        }
+                        onPendingGroupConsumed?.();
+                        uploadThreadRef.current = createdThread.id;
+                        const opened = await openThread(createdThread.id);
+                        if (!opened) {
+                            setNotice({ tone: 'error', text: 'The conversation was created, but it could not be opened for upload. Try opening it from the sidebar.' });
+                            return null;
+                        }
+                        return createdThread;
+                    })().finally(() => { creatingRef.current = null; });
+                }
+                const ensured = await creatingRef.current;
+                if (!ensured) {
+                    failAll('Could not start a conversation');
+                    return;
+                }
+                currentThread = ensured;
+            }
+
+            if (currentThread.sandbox_enabled !== true) {
+                const enabled = await api(`${base}/threads/${enc(currentThread.id)}/sandbox`, { method: 'PUT', body: { enabled: true } });
+                if (!enabled.ok) {
+                    const message = errorCopy(errorCode(enabled));
+                    failAll('Sandbox could not be enabled');
+                    setNotice({ tone: 'error', text: `Could not enable Sandbox for this conversation: ${message}` });
+                    return;
+                }
+                const updated = isRecord(enabled.body) && isRecord(enabled.body.thread) ? parseThread(enabled.body.thread) : null;
+                const nextThread = updated ?? { ...currentThread, sandbox_enabled: true };
+                currentThread = nextThread;
+                applyThread(nextThread);
+                onThreadUpdated?.(nextThread);
+            }
+
+            let successCount = 0;
+            const uploadErrors: string[] = [];
+            for (const { file, item } of pairs) {
+                try {
+                    const data = await readFileAsBase64(file);
+                    const result = await api(`${base}/threads/${enc(currentThread.id)}/sandbox/uploads`, {
+                        method: 'POST',
+                        body: { name: file.name || 'file', data },
+                    });
+                    if (!result.ok) {
+                        const code = errorCode(result);
+                        const message = code === 'payload_too_large' ? 'That file is too large to upload.' : errorCopy(code);
+                        uploadErrors.push(`${file.name || 'That file'}: ${message}`);
+                        setUploads(current => current.map(entry => (entry.id === item.id ? { ...entry, status: 'error' as const, message } : entry)));
+                        continue;
+                    }
+                    const body = isRecord(result.body) ? result.body : {};
+                    const uploadedPath = fullWorkspacePath(str(body.path) || `uploads/${file.name || 'file'}`);
+                    successCount += 1;
+                    setUploads(current => current.map(entry => (entry.id === item.id ? { ...entry, status: 'uploaded' as const, path: uploadedPath } : entry)));
+                } catch {
+                    const message = 'Could not read that file.';
+                    uploadErrors.push(`${file.name || 'That file'}: ${message}`);
+                    setUploads(current => current.map(entry => (entry.id === item.id ? { ...entry, status: 'error' as const, message } : entry)));
+                }
+            }
+            if (successCount > 0) onUploaded?.();
+            const allErrors = [...errors, ...uploadErrors];
+            if (allErrors.length > 0) {
+                setNotice({ tone: 'error', text: allErrors.join(' ') });
+            } else if (successCount > 0) {
+                setNotice({ tone: 'ok', text: successCount === 1 ? `Uploaded ${pairs[0].file.name || 'file'} to /workspace/uploads/.` : `Uploaded ${successCount} files to /workspace/uploads/.` });
+            }
+            return;
+        }
+
+        /* Sandbox mode is unavailable: small UTF-8 text/code files are appended into the draft as fenced blocks. */
+        const errors: string[] = [];
+        const added: string[] = [];
+        for (const file of files) {
+            const label = file.name || 'That file';
+            const kind = textUploadKindOf(file.name || '');
+            if (!kind.text) {
+                errors.push(`${label}: binary file uploads require Sandbox mode.`);
+                continue;
+            }
+            if (file.size > MAX_TEXT_UPLOAD_BYTES) {
+                errors.push(`${label} is larger than 64 KB; binary file uploads require Sandbox mode.`);
+                continue;
+            }
+            try {
+                const text = await readFileText(file);
+                const block = fencedTextBlock(file.name || 'file', text);
+                setDraft(current => {
+                    if (!current) return block;
+                    const separator = current.endsWith('\n\n') ? '' : current.endsWith('\n') ? '\n' : '\n\n';
+                    return `${current}${separator}${block}`;
+                });
+                added.push(label);
+            } catch {
+                errors.push(`${label}: could not read that file.`);
+            }
+        }
+        if (errors.length > 0) {
+            const appended = added.length > 0 ? ` Added ${added.join(', ')} to your message.` : '';
+            setNotice({ tone: 'error', text: `${errors.join(' ')}${appended}` });
+        } else if (added.length > 0) {
+            setNotice({ tone: 'ok', text: `Added ${added.length === 1 ? added[0] : `${added.length} files`} to your message.` });
+        }
+    }, [base, sandboxAvailable, agentId, thread, groupId, openThread, applyThread, onThreadUpdated, onPendingGroupConsumed, onUploaded, setDraft, setNotice]);
+
+    const dragHandlers = {
+        onDragEnter: (event: ReactDragEvent<HTMLElement>) => {
+            if (!Array.from(event.dataTransfer?.types ?? []).includes('Files')) return;
+            event.preventDefault();
+            dragDepthRef.current += 1;
+            setDragActive(true);
+        },
+        onDragOver: (event: ReactDragEvent<HTMLElement>) => {
+            if (!Array.from(event.dataTransfer?.types ?? []).includes('Files')) return;
+            event.preventDefault();
+            if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+        },
+        onDragLeave: (event: ReactDragEvent<HTMLElement>) => {
+            if (!Array.from(event.dataTransfer?.types ?? []).includes('Files')) return;
+            dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+            if (dragDepthRef.current === 0) setDragActive(false);
+        },
+        onDrop: (event: ReactDragEvent<HTMLElement>) => {
+            if (!Array.from(event.dataTransfer?.types ?? []).includes('Files')) return;
+            event.preventDefault();
+            dragDepthRef.current = 0;
+            setDragActive(false);
+            const dropped = Array.from(event.dataTransfer?.files ?? []);
+            if (dropped.length > 0) void uploadFiles(dropped);
+        },
+    };
+
+    return { uploads, uploadFiles, removeUpload, dragActive, dragHandlers };
+};
+
 type PreviewState =
     | { kind: 'loading' }
     | { kind: 'text'; text: string; truncated: boolean; json: boolean }
@@ -4393,6 +4785,27 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
 
     const conversation = useConversation(base, () => { void loadThreads(); }, id => lookup(id).displayName);
     const { open: openThread, reset, thread, applyThread } = conversation;
+    const uploads = useFileUploads({
+        base,
+        sandboxAvailable: status?.sandboxAvailable === true,
+        agentId,
+        thread,
+        groupId: thread ? null : pendingGroupId,
+        openThread,
+        applyThread,
+        onThreadUpdated: updated => {
+            setThreads(prev => prev.map(entry => (entry.id === updated.id ? updated : entry)));
+        },
+        onPendingGroupConsumed: () => {
+            if (pendingGroupId) {
+                setCollapsedCustomGroups(prev => (pendingGroupId in prev && prev[pendingGroupId] ? { ...prev, [pendingGroupId]: false } : prev));
+                setPendingGroupId(null);
+            }
+        },
+        onUploaded: () => setSandboxPanelRefresh(value => value + 1),
+        setDraft,
+        setNotice,
+    });
 
     // First paint: the user's conversations with the newest one open, and whether this user may configure the plugin.
     useEffect(() => {
@@ -5482,7 +5895,8 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                 </aside>
             )}
 
-            <main style={{ display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0, overflow: 'hidden', background: T.canvas }}>
+            <main {...uploads.dragHandlers} style={{ position: 'relative', display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0, overflow: 'hidden', background: T.canvas }}>
+                {uploads.dragActive ? <DropOverlay accent={agent.accentColor} /> : null}
                 <header style={{
                     display: 'flex', alignItems: 'center', gap: 8, height: narrow ? 52 : 56, padding: narrow ? '0 12px' : '0 20px',
                     flexShrink: 0, background: T.canvas, borderBottom: `1px solid ${T.border}`, minWidth: 0, boxSizing: 'border-box',
@@ -5624,6 +6038,7 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                             </div>
                         ) : null}
                         {conversation.error ? <ErrorBanner code={conversation.error} onClose={() => conversation.setError(null)} /> : null}
+                        <UploadChipBar items={uploads.uploads} onRemove={uploads.removeUpload} />
                         <Composer
                             value={draft}
                             onChange={setDraft}
@@ -5634,6 +6049,7 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                             placeholder={`Message ${agent.displayName}…`}
                             flags={flags}
                             onFlags={setFlags}
+                            onFiles={files => { void uploads.uploadFiles(files); }}
                         />
                     </div>
                 </div>
