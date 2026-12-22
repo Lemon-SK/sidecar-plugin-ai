@@ -777,11 +777,15 @@ const backendHealth = async (cfg: SidecarAiConfig, signal?: AbortSignal): Promis
     }
 };
 
-/** `tools` of `POST /v1/runs`: 'sandbox' is sent ONLY when the thread opted in AND the backend advertises it. */
-const sandboxToolsFor = async (threadRow: Record<string, unknown> | null | undefined, sidecar: SidecarAiConfig, signal?: AbortSignal): Promise<{ scopes: ['sandbox'] } | null> => {
-    if (!sandboxEnabledOn(threadRow)) return null;
-    const health = await backendHealth(sidecar, signal);
-    return health.sandbox ? { scopes: ['sandbox'] } : null;
+/** Active Sidecar tool scopes sent on every `POST /v1/runs`; `'sandbox'` is appended only when the thread opted in AND the backend advertises it. */
+const BASE_TOOL_SCOPES = ['tickets', 'tickets_write', 'clients', 'kb', 'kb_write', 'notes', 'memory', 'web'] as const;
+const runToolsFor = async (threadRow: Record<string, unknown> | null | undefined, sidecar: SidecarAiConfig, signal?: AbortSignal): Promise<{ scopes: string[] }> => {
+    const scopes: string[] = [...BASE_TOOL_SCOPES];
+    if (sandboxEnabledOn(threadRow)) {
+        const health = await backendHealth(sidecar, signal);
+        if (health.sandbox) scopes.push('sandbox');
+    }
+    return { scopes };
 };
 
 /* -------------------------------------------------------------------------- */
@@ -1808,7 +1812,7 @@ const toChatHistory = (rows: ReadonlyArray<Record<string, unknown>>): Array<{ ro
 
 /** Releases a reservation (or any binding) only while the thread is still bound to exactly `token`. */
 const releaseBinding = (database: SqlDatabase, threadId: string, userId: string, token: string) => database.query(
-    `UPDATE ai_threads SET active_run_id = NULL, active_run_idempotency_key = NULL, updated_at = now()
+    `UPDATE ai_threads SET active_run_id = NULL, active_backend_run_id = NULL, active_run_idempotency_key = NULL, updated_at = now()
       WHERE id = $1 AND user_id = $2 AND active_run_id = $3`,
     [threadId, userId, token],
 );
@@ -2046,6 +2050,9 @@ const startHandoff = async (input: {
         promptText: handoffPrompt,
     });
     const idempotencyKey = crypto.randomUUID();
+    const runId = crypto.randomUUID();
+    // A newly created child thread always has sandbox_enabled = false, so only the active Sidecar tool scopes are sent.
+    const tools = await runToolsFor(null, input.sidecar, input.signal);
     const payload = {
         agent: {
             id: handoff.target.id,
@@ -2055,32 +2062,44 @@ const startHandoff = async (input: {
         messages: [{ role: 'user', content: handoff.task.slice(0, MAX_PROMPT) }],
         context: childContextItems.map(item => ({ kind: item.kind, label: item.label.slice(0, 300), detail: item.detail ? item.detail.slice(0, 500) : null })),
         model,
-        ref: { threadId: childId, ownerId: userId, ...(userMessageId ? { userMessageId } : {}) },
+        tools,
+        ref: { threadId: childId, ownerId: userId, ...(userMessageId ? { userMessageId } : {}), runId },
     };
+    // Persist the host-facing run key BEFORE the backend can execute a tool: `x-sidecar-ai-run` must already match `active_run_id`.
+    const reservedChild = await database.query(
+        `UPDATE ai_threads SET active_run_id = $3, active_backend_run_id = NULL, active_run_idempotency_key = $4, last_event_seq = 0, updated_at = NOW()
+          WHERE id = $1 AND user_id = $2 AND active_run_id IS NULL RETURNING id`,
+        [childId, userId, runId, idempotencyKey],
+    );
+    if (reservedChild.length === 0) {
+        await markFailed();
+        return;
+    }
     const timer = timeoutController(CREATE_RUN_TIMEOUT_MS, input.signal);
-    let runId: string | null = null;
+    let backendRunId: string | null = null;
     try {
         const response = await sidecarRequest(input.sidecar, 'POST', '/v1/runs', payload, { 'idempotency-key': idempotencyKey }, timer.signal);
         if (response.ok) {
             const body: unknown = await response.json().catch(() => null);
             const id = isRecord(body) ? body.id : null;
-            if (typeof id === 'string' && RUN_ID.test(id)) runId = id.toLowerCase();
+            if (typeof id === 'string' && RUN_ID.test(id)) backendRunId = id.toLowerCase();
         } else {
             await response.body?.cancel().catch(() => undefined);
         }
     } catch {
-        runId = null;
+        backendRunId = null;
     } finally {
         timer.clear();
     }
-    if (!runId) {
+    if (!backendRunId) {
+        await releaseBinding(database, childId, userId, runId).catch(() => undefined);
         await markFailed();
         return;
     }
     const bound = await database.query(
-        `UPDATE ai_threads SET active_run_id = $3, active_run_idempotency_key = $4, last_event_seq = 0, updated_at = NOW()
-          WHERE id = $1 AND user_id = $2 AND active_run_id IS NULL RETURNING id`,
-        [childId, userId, runId, idempotencyKey],
+        `UPDATE ai_threads SET active_backend_run_id = $4, updated_at = NOW()
+          WHERE id = $1 AND user_id = $2 AND active_run_id = $3 RETURNING id`,
+        [childId, userId, runId, backendRunId],
     );
     if (bound.length === 0) await markFailed();
 };
@@ -2247,7 +2266,7 @@ const postMessage = async (raw: unknown) => {
             idempotencyKey = crypto.randomUUID();
             const reserved = await database.query(
                 `UPDATE ai_threads
-                    SET active_run_id = $3, active_run_idempotency_key = $4, last_event_seq = 0, updated_at = NOW()
+                    SET active_run_id = $3, active_backend_run_id = NULL, active_run_idempotency_key = $4, last_event_seq = 0, updated_at = NOW()
                   WHERE id = $1 AND user_id = $2
                     AND (active_run_id IS NULL
                          OR (active_run_id LIKE 'pending:%' AND updated_at < NOW() - ($5::int * interval '1 second')))
@@ -2308,32 +2327,42 @@ const postMessage = async (raw: unknown) => {
 
         /* ---- sidecar-ai backend: an asynchronous durable run ---- */
         if (backend.mode === 'sidecar_ai' && backend.sidecar && reservationToken) {
-            // Omit `ref.runId` and `team` in standalone plugin mode: `sidecar-ai`'s built-in tools require the legacy host `/api/ai/v1`
-            // authorizer (which returns `sidecar_auth_failed` without it). Delegation runs through our plugin handoff blocks + live `ctx.host` context instead.
+            // `ref.runId` is the host-facing run key Sidecar Core's service-context routes (`x-sidecar-ai-run`) match against
+            // `ai_threads.active_run_id`; the backend's own `run.id` is stored separately (`active_backend_run_id`) for poll/cancel.
             const effectiveModel = agent.model ?? backend.model ?? null;
             // Delegation is for root threads only (depth 0): a child thread never delegates further.
             const isRoot = !thread.parent_thread_id;
             const roster = isRoot ? await loadCharacters(database) : [];
             const others = roster.filter(item => item.id !== agentId);
             const instructions = `${roster.length >= 2 && others.length >= 1 ? `${agent.systemPrompt}\n${handoffInstructions(others)}` : agent.systemPrompt}${contextInstructionNote(contextItems, countsNote)}${groupContext ? `\n\n${groupContext}` : ''}`;
-            const sandboxTools = await sandboxToolsFor(thread, backend.sidecar, ctx.signal);
+            const tools = await runToolsFor(thread, backend.sidecar, ctx.signal);
+            const runId = crypto.randomUUID();
             const payload = {
                 agent: { id: agentId, displayName: agent.name, instructions },
                 messages: capHistory(history),
                 context: contextItems.map(item => ({ kind: item.kind, label: item.label.slice(0, 300), detail: item.detail ? item.detail.slice(0, 500) : null })),
                 ...(effectiveModel ? { model: effectiveModel } : {}),
-                ...(sandboxTools ? { tools: sandboxTools } : {}),
-                ref: { threadId, ownerId: userId, userMessageId },
+                tools,
+                ref: { threadId, ownerId: userId, userMessageId, runId },
             };
+            // Persist `active_run_id = ref.runId` BEFORE the backend can execute a tool (it must match `x-sidecar-ai-run`).
+            const promoted = await database.query(
+                `UPDATE ai_threads SET active_run_id = $3, active_backend_run_id = NULL, updated_at = now()
+                  WHERE id = $1 AND user_id = $2 AND active_run_id = $4
+                RETURNING id`,
+                [threadId, userId, runId, reservationToken],
+            );
+            if (promoted.length === 0) return { status: 503, body: { error: 'unavailable', userMessage } };
+            reservationToken = runId; // the `finally` release now targets the promoted run key
             const timer = timeoutController(CREATE_RUN_TIMEOUT_MS, ctx.signal);
-            let runId: string | null = null;
+            let backendRunId: string | null = null;
             let failure = 'ai_upstream_error';
             try {
                 const response = await sidecarRequest(backend.sidecar, 'POST', '/v1/runs', payload, { 'idempotency-key': idempotencyKey }, timer.signal);
                 if (response.ok) {
                     const created: unknown = await response.json().catch(() => null);
                     const id = isRecord(created) ? created.id : null;
-                    if (typeof id === 'string' && RUN_ID.test(id)) runId = id.toLowerCase();
+                    if (typeof id === 'string' && RUN_ID.test(id)) backendRunId = id.toLowerCase();
                 } else {
                     failure = upstreamError(response.status);
                     await response.body?.cancel().catch(() => undefined);
@@ -2344,14 +2373,14 @@ const postMessage = async (raw: unknown) => {
                 timer.clear();
             }
             // No accepted run: the `finally` below releases the reservation so the thread is not stuck.
-            if (!runId) return { status: 503, body: { error: failure, userMessage } };
+            if (!backendRunId) return { status: 503, body: { error: failure, userMessage } };
 
             const attached = await database.query(
                 `UPDATE ai_threads
-                    SET active_run_id = $3, updated_at = now()
+                    SET active_backend_run_id = $3, updated_at = now()
                   WHERE id = $1 AND user_id = $2 AND active_run_id = $4
                 RETURNING id`,
-                [threadId, userId, runId, reservationToken],
+                [threadId, userId, backendRunId, runId],
             );
             if (attached.length === 0) return { status: 503, body: { error: 'unavailable', userMessage } };
             bound = true;
@@ -2512,7 +2541,7 @@ const finishRun = async (
 ) => inTransaction(database, async tx => {
     const cleared = await tx.query(
         `UPDATE ai_threads
-            SET active_run_id = NULL, active_run_idempotency_key = NULL,
+            SET active_run_id = NULL, active_backend_run_id = NULL, active_run_idempotency_key = NULL,
                 last_event_seq = GREATEST(last_event_seq, $4::int), updated_at = now()
           WHERE id = $1 AND user_id = $2 AND active_run_id = $3
         RETURNING id`,
@@ -2708,7 +2737,7 @@ const maybeStartParentSynthesis = async (input: {
     const pendingToken = `${PENDING_PREFIX}${Date.now()}:${crypto.randomUUID()}`;
     const reserved = await input.database.query(
         `UPDATE ai_threads
-            SET active_run_id = $3, active_run_idempotency_key = $4, last_event_seq = 0, updated_at = NOW()
+            SET active_run_id = $3, active_backend_run_id = NULL, active_run_idempotency_key = $4, last_event_seq = 0, updated_at = NOW()
           WHERE id = $1 AND user_id = $2 AND active_run_id IS NULL
           RETURNING id, agent_id, model, sandbox_enabled`,
         [parentId, input.userId, pendingToken, synthIdemKey],
@@ -2716,10 +2745,11 @@ const maybeStartParentSynthesis = async (input: {
     const parentRow = reserved[0];
     if (!parentRow) return;
 
+    let currentToken = pendingToken;
     const release = () => input.database.query(
-        `UPDATE ai_threads SET active_run_id = NULL, active_run_idempotency_key = NULL, updated_at = NOW()
+        `UPDATE ai_threads SET active_run_id = NULL, active_backend_run_id = NULL, active_run_idempotency_key = NULL, updated_at = NOW()
           WHERE id = $1 AND user_id = $2 AND active_run_id = $3`,
-        [parentId, input.userId, pendingToken],
+        [parentId, input.userId, currentToken],
     ).catch(() => undefined);
 
     try {
@@ -2763,7 +2793,8 @@ const maybeStartParentSynthesis = async (input: {
         history.push({ role: 'user', content: synthPrompt.slice(0, MAX_PROMPT) });
 
         const effectiveModel = parentAgent.model ?? input.defaultModel;
-        const sandboxTools = await sandboxToolsFor(parentRow, input.sidecar, input.signal);
+        const tools = await runToolsFor(parentRow, input.sidecar, input.signal);
+        const runId = crypto.randomUUID();
         const payload = {
             agent: {
                 id: parentAgent.id,
@@ -2773,33 +2804,41 @@ const maybeStartParentSynthesis = async (input: {
             messages: capHistory(history),
             context: [],
             ...(effectiveModel ? { model: effectiveModel } : {}),
-            ...(sandboxTools ? { tools: sandboxTools } : {}),
-            ref: { threadId: parentId, ownerId: input.userId },
+            tools,
+            ref: { threadId: parentId, ownerId: input.userId, runId },
         };
+        // Persist `active_run_id = ref.runId` BEFORE the backend can execute a tool (it must match `x-sidecar-ai-run`).
+        const promoted = await input.database.query(
+            `UPDATE ai_threads SET active_run_id = $4, active_backend_run_id = NULL, updated_at = NOW()
+              WHERE id = $1 AND user_id = $2 AND active_run_id = $3 RETURNING id`,
+            [parentId, input.userId, pendingToken, runId],
+        );
+        if (promoted.length === 0) return;
+        currentToken = runId;
         const timer = timeoutController(CREATE_RUN_TIMEOUT_MS, input.signal);
-        let runId: string | null = null;
+        let backendRunId: string | null = null;
         try {
             const response = await sidecarRequest(input.sidecar, 'POST', '/v1/runs', payload, { 'idempotency-key': synthIdemKey }, timer.signal);
             if (response.ok) {
                 const body: unknown = await response.json().catch(() => null);
                 const id = isRecord(body) ? body.id : null;
-                if (typeof id === 'string' && RUN_ID.test(id)) runId = id.toLowerCase();
+                if (typeof id === 'string' && RUN_ID.test(id)) backendRunId = id.toLowerCase();
             } else {
                 await response.body?.cancel().catch(() => undefined);
             }
         } catch {
-            runId = null;
+            backendRunId = null;
         } finally {
             timer.clear();
         }
-        if (!runId) {
+        if (!backendRunId) {
             await release();
             return;
         }
         await input.database.query(
-            `UPDATE ai_threads SET active_run_id = $4, last_event_seq = 0, updated_at = NOW()
+            `UPDATE ai_threads SET active_backend_run_id = $4, updated_at = NOW()
               WHERE id = $1 AND user_id = $2 AND active_run_id = $3`,
-            [parentId, input.userId, pendingToken, runId],
+            [parentId, input.userId, runId, backendRunId],
         );
     } catch (error) {
         await release();
@@ -2883,11 +2922,22 @@ const pollRun = async (raw: unknown) => {
         const backend = await loadBackend(secrets);
         if (!backend.sidecar) return fail(503, 'ai_not_configured');
 
+        // `active_run_id` is the host-facing run key; the backend stream is read using the separately bound backend run id.
+        const backendRows = await database.query(
+            `SELECT active_backend_run_id, (updated_at > now() - interval '20 seconds') AS fresh FROM ai_threads WHERE id = $1 AND user_id = $2 LIMIT 1`,
+            [threadId, userId],
+        );
+        const storedBackendRun = backendRows[0]?.active_backend_run_id;
+        const hasBackendRun = typeof storedBackendRun === 'string' && RUN_ID.test(storedBackendRun);
+        // Run key persisted but `POST /v1/runs` has not returned yet (new rows only; legacy rows were bound to the backend id): not pollable yet.
+        if (!hasBackendRun && backendRows[0]?.fresh === true) return ok({ events: [], lastSeq: storedSeq, done: false, status: 'running', sandboxEvents: [] });
+        const backendRunId = hasBackendRun ? String(storedBackendRun).toLowerCase() : normalizedRun;
+
         const requested = Number(ctx.query?.after);
         const after = Number.isInteger(requested) && requested >= 0 ? requested : storedSeq;
         const agentId = threadAgent(thread);
 
-        const fetched = await fetchRunEvents(backend.sidecar, normalizedRun, after, deadline, MAX_POLL_EVENTS, ctx.signal);
+        const fetched = await fetchRunEvents(backend.sidecar, backendRunId, after, deadline, MAX_POLL_EVENTS, ctx.signal);
         if (!fetched.ok) {
             if (fetched.status === 404) {
                 await finishRun(database, threadId, userId, normalizedRun, storedSeq, null, agentId);
@@ -2923,7 +2973,7 @@ const pollRun = async (raw: unknown) => {
             // The text of the whole run, read contiguously from seq 1. A poll that started at 0 already holds all of it.
             let all: RunEvent[] | null = after === 0 ? events : null;
             if (!all) {
-                const replay = await replayRun(backend.sidecar, normalizedRun, deadline, ctx.signal);
+                const replay = await replayRun(backend.sidecar, backendRunId, deadline, ctx.signal);
                 all = replay.complete ? replay.events : null;
             }
             if (!all) {
@@ -3021,10 +3071,17 @@ const cancelRun = async (raw: unknown) => {
         const backend = await loadBackend(secrets);
         if (!backend.sidecar) return fail(503, 'ai_not_configured');
 
+        const backendRows = await database.query(
+            'SELECT active_backend_run_id FROM ai_threads WHERE id = $1 AND user_id = $2 LIMIT 1',
+            [threadId, userId],
+        );
+        const storedBackendRun = backendRows[0]?.active_backend_run_id;
+        const backendRunId = typeof storedBackendRun === 'string' && RUN_ID.test(storedBackendRun) ? storedBackendRun.toLowerCase() : normalizedRun;
+
         let status = 0;
         const timer = timeoutController(CANCEL_TIMEOUT_MS, ctx.signal);
         try {
-            const response = await sidecarRequest(backend.sidecar, 'POST', `/v1/runs/${normalizedRun}/cancel`, undefined, {}, timer.signal);
+            const response = await sidecarRequest(backend.sidecar, 'POST', `/v1/runs/${backendRunId}/cancel`, undefined, {}, timer.signal);
             status = response.status;
             await response.body?.cancel().catch(() => undefined);
         } catch {
@@ -3040,7 +3097,7 @@ const cancelRun = async (raw: unknown) => {
         if (!confirmed && status !== 404) return fail(503, status === 0 ? 'ai_upstream_error' : upstreamError(status));
 
         await database.query(
-            `UPDATE ai_threads SET active_run_id = NULL, active_run_idempotency_key = NULL, updated_at = now()
+            `UPDATE ai_threads SET active_run_id = NULL, active_backend_run_id = NULL, active_run_idempotency_key = NULL, updated_at = now()
               WHERE id = $1 AND user_id = $2 AND active_run_id = $3`,
             [threadId, userId, normalizedRun],
         );
