@@ -356,6 +356,69 @@ type Thread = {
     delegation_summary: string | null;
     /** Custom user group (v2.2): `null` means ungrouped. */
     group_id: string | null;
+    /** Per-thread explicit opt-in to the persistent sandbox workspace (v2.5). */
+    sandbox_enabled: boolean;
+};
+
+type SandboxStatus = 'off' | 'creating' | 'running' | 'stopped' | 'deleting' | 'error';
+
+const SANDBOX_STATUSES: readonly string[] = ['off', 'creating', 'running', 'stopped', 'deleting', 'error'];
+const sandboxStatusOf = (value: unknown): SandboxStatus =>
+    typeof value === 'string' && SANDBOX_STATUSES.includes(value) ? (value as SandboxStatus) : 'off';
+
+type SandboxState = {
+    status: SandboxStatus;
+    diskBytes: number;
+    diskLimitBytes: number | null;
+    expiresAt: string | null;
+    lastUsedAt: string | null;
+};
+
+type SandboxFileEntry = {
+    path: string;
+    size: number;
+    isDir: boolean;
+    mtime: string;
+};
+
+type SandboxFileListing = {
+    files: SandboxFileEntry[];
+    diskBytes: number;
+    diskLimitBytes: number | null;
+};
+
+type SandboxGeneratedFile = string | { path: string; size?: number };
+
+type ParsedSandboxEvent = {
+    type: 'tool.started' | 'tool.completed';
+    callId: string;
+    tool: string;
+    seq?: number;
+    title?: string;
+    command?: string;
+    status?: string;
+    exitCode?: number;
+    durationMs?: number;
+    stdout?: string;
+    stderr?: string;
+    generatedFiles?: string[];
+    path?: string;
+    summary?: string;
+};
+
+type SandboxCommand = {
+    key: string;
+    callId: string;
+    tool: string;
+    command: string;
+    running: boolean;
+    status: string | null;
+    exitCode: number | null;
+    durationMs: number | null;
+    stdout: string;
+    stderr: string;
+    generatedFiles: string[];
+    title: string;
 };
 
 type ThreadGroup = {
@@ -401,6 +464,7 @@ type Mode = 'sidecar_ai' | 'openrouter' | 'unconfigured';
 type Status = {
     mode: Mode;
     backend: { ready: boolean; defaultModel: string | null; allowedModels: string[] } | null;
+    sandboxAvailable: boolean;
     openrouter: { configured: boolean; model: string };
 };
 
@@ -486,6 +550,7 @@ const parseThread = (value: unknown): Thread | null => {
         delegation_progress: Number.isFinite(Number(value.delegation_progress)) ? Math.max(0, Math.min(100, Math.round(Number(value.delegation_progress)))) : 0,
         delegation_summary: typeof value.delegation_summary === 'string' && value.delegation_summary.length > 0 ? value.delegation_summary : null,
         group_id: typeof value.group_id === 'string' && value.group_id.length > 0 ? value.group_id : null,
+        sandbox_enabled: value.sandbox_enabled === true,
     };
 };
 
@@ -550,6 +615,7 @@ const delegationAvatarState = (status: DelegationStatus | null): AvatarState =>
     status === 'running' ? 'working' : status === 'completed' ? 'success' : status === 'failed' || status === 'cancelled' ? 'warning' : status === 'queued' ? 'thinking' : 'idle';
 
 const threadHref = (id: string): string => `${PAGE_HREF}?thread=${enc(id)}`;
+const threadFilesHref = (id: string): string => `${PAGE_HREF}?thread=${enc(id)}&files=1`;
 
 const parseMessage = (value: unknown): Message | null => {
     if (!isRecord(value) || typeof value.id !== 'string' || typeof value.content !== 'string') return null;
@@ -592,7 +658,7 @@ const parseStatus = (body: unknown): Status | null => {
     const openrouter = isRecord(body.openrouter)
         ? { configured: body.openrouter.configured === true, model: str(body.openrouter.model) }
         : { configured: false, model: '' };
-    return { mode, backend, openrouter };
+    return { mode, backend, sandboxAvailable: body.sandboxAvailable === true, openrouter };
 };
 
 const parseConfig = (body: unknown): ConfigView | null => {
@@ -605,6 +671,169 @@ const parseConfig = (body: unknown): ConfigView | null => {
         sidecarAiKeyId: typeof body.sidecarAiKeyId === 'string' ? body.sidecarAiKeyId : null,
         model: typeof body.model === 'string' ? body.model : null,
     };
+};
+
+const nonNegativeNumber = (value: unknown): number | null => {
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return Math.round(value);
+    if (typeof value === 'string' && value.trim().length > 0) {
+        const parsed = Number(value);
+        if (Number.isFinite(parsed) && parsed >= 0) return Math.round(parsed);
+    }
+    return null;
+};
+
+const parseSandboxState = (body: unknown): SandboxState | null => {
+    if (!isRecord(body)) return null;
+    return {
+        status: sandboxStatusOf(body.status),
+        diskBytes: nonNegativeNumber(body.diskBytes) ?? 0,
+        diskLimitBytes: nonNegativeNumber(body.diskLimitBytes),
+        expiresAt: typeof body.expiresAt === 'string' && body.expiresAt.length > 0 ? body.expiresAt : null,
+        lastUsedAt: typeof body.lastUsedAt === 'string' && body.lastUsedAt.length > 0 ? body.lastUsedAt : null,
+    };
+};
+
+const parseSandboxFiles = (body: unknown): SandboxFileListing | null => {
+    if (!isRecord(body)) return null;
+    const files: SandboxFileEntry[] = [];
+    if (Array.isArray(body.files)) {
+        for (const item of body.files) {
+            if (!isRecord(item) || typeof item.path !== 'string' || item.path.length === 0) continue;
+            const mtimeRaw = item.mtime;
+            files.push({
+                path: item.path,
+                size: nonNegativeNumber(item.size) ?? 0,
+                isDir: item.isDir === true,
+                mtime: typeof mtimeRaw === 'string' ? mtimeRaw : '',
+            });
+        }
+    }
+    return {
+        files,
+        diskBytes: nonNegativeNumber(body.diskBytes) ?? 0,
+        diskLimitBytes: nonNegativeNumber(body.diskLimitBytes),
+    };
+};
+
+const parseGeneratedFilePaths = (value: unknown): string[] => {
+    if (!Array.isArray(value)) return [];
+    const out: string[] = [];
+    for (const item of value) {
+        const path = typeof item === 'string' ? item : isRecord(item) && typeof item.path === 'string' ? item.path : '';
+        if (path.length > 0) out.push(path);
+    }
+    return out;
+};
+
+const parseSandboxEvent = (value: unknown): ParsedSandboxEvent | null => {
+    if (!isRecord(value)) return null;
+    const typeRaw = str(value.type) || str(value.event);
+    if (typeRaw !== 'tool.started' && typeRaw !== 'tool.completed') return null;
+    let tool = str(value.tool) || str(value.toolName) || str(value.name);
+    if (!tool && typeRaw === 'tool.completed' && (value.command !== undefined || value.exitCode !== undefined || value.exit_code !== undefined || value.stdout !== undefined || value.stderr !== undefined || value.generatedFiles !== undefined)) {
+        tool = 'sandbox_exec';
+    }
+    if (!tool || !tool.startsWith('sandbox_')) return null;
+    const callId = str(value.callId) || str(value.call_id) || str(value.toolCallId)
+        || `seq-${Number.isFinite(Number(value.seq)) ? Number(value.seq) : '0'}`;
+    const out: ParsedSandboxEvent = { type: typeRaw, callId, tool };
+    const seq = Number(value.seq);
+    if (Number.isFinite(seq)) out.seq = Math.round(seq);
+    const title = str(value.title);
+    if (title) out.title = title;
+    const command = str(value.command) || str(value.cmd);
+    if (command) out.command = command;
+    const status = str(value.status);
+    if (status) out.status = status;
+    const exitRaw = value.exitCode ?? value.exit_code;
+    if (exitRaw !== undefined && exitRaw !== null && Number.isFinite(Number(exitRaw))) out.exitCode = Math.trunc(Number(exitRaw));
+    const durationRaw = value.durationMs ?? value.duration_ms;
+    if (durationRaw !== undefined && durationRaw !== null && Number.isFinite(Number(durationRaw)) && Number(durationRaw) >= 0) out.durationMs = Math.round(Number(durationRaw));
+    if (typeof value.stdout === 'string') out.stdout = value.stdout;
+    if (typeof value.stderr === 'string') out.stderr = value.stderr;
+    const generatedFiles = parseGeneratedFilePaths(value.generatedFiles ?? value.generated_files);
+    if (generatedFiles.length > 0) out.generatedFiles = generatedFiles;
+    const path = str(value.path);
+    if (path) out.path = path;
+    const summary = str(value.summary);
+    if (summary) out.summary = summary;
+    return out;
+};
+
+/** Prefer the server's structured `sandboxEvents`; fall back to projected tool events for resilience. */
+const sandboxEventsOfPoll = (body: Record<string, unknown>, events: readonly unknown[]): ParsedSandboxEvent[] => {
+    if (Array.isArray(body.sandboxEvents)) {
+        const direct = body.sandboxEvents.map(parseSandboxEvent).filter((item): item is ParsedSandboxEvent => item !== null);
+        if (direct.length > 0) return direct;
+    }
+    const derived: ParsedSandboxEvent[] = [];
+    for (const raw of events) {
+        if (!isRecord(raw) || typeof raw.type !== 'string') continue;
+        const data = isRecord(raw.data) ? raw.data : {};
+        const parsed = parseSandboxEvent({ ...data, type: raw.type, seq: raw.seq });
+        if (parsed) derived.push(parsed);
+    }
+    return derived;
+};
+
+const relWorkspacePath = (path: string): string => {
+    const trimmed = path.trim();
+    if (trimmed === '/workspace') return '';
+    if (trimmed.startsWith('/workspace/')) return trimmed.slice('/workspace/'.length);
+    if (trimmed.startsWith('workspace/')) return trimmed.slice('workspace/'.length);
+    return trimmed.replace(/^\/+/, '');
+};
+
+const fullWorkspacePath = (path: string): string => {
+    const rel = relWorkspacePath(path);
+    return rel ? `/workspace/${rel}` : '/workspace';
+};
+
+const sandboxDownloadUrl = (base: string, threadId: string, path: string): string => {
+    const rel = relWorkspacePath(path);
+    return `${base}/threads/${enc(threadId)}/sandbox/download?path=${enc(rel || path)}`;
+};
+
+const fileBaseName = (path: string): string => {
+    const rel = relWorkspacePath(path);
+    const parts = rel.split('/').filter(Boolean);
+    return parts[parts.length - 1] ?? rel ?? 'file';
+};
+
+const formatBytes = (bytes: number): string => {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let value = bytes;
+    let unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+        value /= 1024;
+        unit += 1;
+    }
+    const rounded = unit === 0 ? Math.round(value) : value >= 100 ? Math.round(value) : Math.round(value * 10) / 10;
+    return `${rounded} ${units[unit]}`;
+};
+
+const formatDuration = (ms: number): string => {
+    if (!Number.isFinite(ms) || ms < 0) return '';
+    if (ms < 1000) return `${Math.round(ms)}ms`;
+    const seconds = ms / 1000;
+    if (seconds < 60) return `${Math.round(seconds * 10) / 10}s`;
+    const minutes = Math.floor(seconds / 60);
+    const rest = Math.round(seconds % 60);
+    return `${minutes}m ${rest}s`;
+};
+
+const countdownLabel = (iso: string): { text: string; title: string } => {
+    const target = Date.parse(iso);
+    if (!Number.isFinite(target)) return { text: '', title: iso };
+    const diff = target - Date.now();
+    if (diff <= 0) return { text: 'Expired', title: iso };
+    const totalMinutes = Math.floor(diff / 60_000);
+    const days = Math.floor(totalMinutes / 1440);
+    const hours = Math.floor((totalMinutes % 1440) / 60);
+    const minutes = totalMinutes % 60;
+    const span = days > 0 ? `${days}d ${hours}h` : hours > 0 ? `${hours}h ${minutes}m` : totalMinutes > 0 ? `${minutes}m` : '< 1m';
+    return { text: `Expires in ${span}`, title: iso };
 };
 
 const store = {
@@ -704,6 +933,8 @@ const useConversation = (base: string, onChanged?: () => void, nameOf?: (id: Age
     const [activity, setActivity] = useState<string | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [flash, setFlash] = useState(false);
+    const [sandboxCards, setSandboxCards] = useState<SandboxCommand[]>([]);
+    const [sandboxRefresh, setSandboxRefresh] = useState(0);
     const token = useRef(0);
     const threadRef = useRef<Thread | null>(null);
     threadRef.current = thread;
@@ -732,6 +963,60 @@ const useConversation = (base: string, onChanged?: () => void, nameOf?: (id: Age
     const appendOnce = (message: Message | null) => {
         if (!message) return;
         setMessages(current => (current.some(item => item.id === message.id) ? current : [...current.filter(item => !item.local), message]));
+    };
+
+    const applySandboxEvents = (incoming: readonly ParsedSandboxEvent[]) => {
+        if (incoming.length === 0) return;
+        if (incoming.some(event => event.type === 'tool.completed' && event.tool.startsWith('sandbox_'))) {
+            setSandboxRefresh(value => value + 1);
+        }
+        setSandboxCards(current => {
+            let next = current.slice();
+            for (const event of incoming) {
+                const callId = event.callId;
+                const idx = next.findIndex(card => card.callId === callId);
+                if (event.type === 'tool.started') {
+                    if (event.tool !== 'sandbox_exec') continue;
+                    const card: SandboxCommand = idx >= 0 ? { ...next[idx] } : {
+                        key: callId, callId, tool: 'sandbox_exec', command: '', running: true, status: null,
+                        exitCode: null, durationMs: null, stdout: '', stderr: '', generatedFiles: [], title: '',
+                    };
+                    card.tool = event.tool;
+                    card.command = event.command ?? card.command;
+                    card.title = event.title ?? card.title;
+                    card.running = true;
+                    card.status = event.status ?? card.status;
+                    if (event.exitCode !== undefined) card.exitCode = event.exitCode;
+                    if (event.durationMs !== undefined) card.durationMs = event.durationMs;
+                    if (event.stdout !== undefined) card.stdout = event.stdout;
+                    if (event.stderr !== undefined) card.stderr = event.stderr;
+                    if (event.generatedFiles && event.generatedFiles.length > 0) card.generatedFiles = event.generatedFiles;
+                    if (idx >= 0) next[idx] = card;
+                    else next = [...next, card];
+                } else if (event.type === 'tool.completed') {
+                    const existing = idx >= 0 ? next[idx] : null;
+                    const targetTool = event.tool || existing?.tool || '';
+                    if (targetTool !== 'sandbox_exec' && existing?.tool !== 'sandbox_exec') continue;
+                    const card: SandboxCommand = existing ? { ...existing } : {
+                        key: callId, callId, tool: 'sandbox_exec', command: '', running: false, status: null,
+                        exitCode: null, durationMs: null, stdout: '', stderr: '', generatedFiles: [], title: '',
+                    };
+                    card.tool = 'sandbox_exec';
+                    card.command = event.command ?? card.command;
+                    card.title = event.title ?? card.title;
+                    card.running = false;
+                    card.status = event.status ?? card.status ?? (event.exitCode === undefined ? null : event.exitCode === 0 ? 'ok' : 'failed');
+                    if (event.exitCode !== undefined) card.exitCode = event.exitCode;
+                    if (event.durationMs !== undefined) card.durationMs = event.durationMs;
+                    if (event.stdout !== undefined) card.stdout = event.stdout;
+                    if (event.stderr !== undefined) card.stderr = event.stderr;
+                    if (event.generatedFiles && event.generatedFiles.length > 0) card.generatedFiles = event.generatedFiles;
+                    if (idx >= 0) next[idx] = card;
+                    else next = [...next, card];
+                }
+            }
+            return next;
+        });
     };
 
     const poll = useCallback(async (threadId: string, runId: string, startAfter: number, mine: number) => {
@@ -798,6 +1083,8 @@ const useConversation = (base: string, onChanged?: () => void, nameOf?: (id: Age
                     }
                 }
             }
+            const sandboxEvents = sandboxEventsOfPoll(body, events);
+            if (sandboxEvents.length > 0) applySandboxEvents(sandboxEvents);
             if (Array.isArray(body.children)) setChildren(parseThreads(body.children));
             if (events.length > 0) setStream(text);
             if (Number.isFinite(Number(body.lastSeq))) after = Math.max(after, Number(body.lastSeq));
@@ -886,6 +1173,7 @@ const useConversation = (base: string, onChanged?: () => void, nameOf?: (id: Age
         setStream('');
         setActivity(null);
         setLive({});
+        setSandboxCards([]);
         const result = await api(`${base}/threads/${enc(id)}`);
         if (token.current !== mine) return false;
         const loaded = result.ok && isRecord(result.body) ? parseThread(result.body.item) : null;
@@ -923,6 +1211,7 @@ const useConversation = (base: string, onChanged?: () => void, nameOf?: (id: Age
         setStream('');
         setActivity(null);
         setError(null);
+        setSandboxCards([]);
         setPhase('idle');
     }, []);
 
@@ -934,6 +1223,7 @@ const useConversation = (base: string, onChanged?: () => void, nameOf?: (id: Age
         setError(null);
         setStream('');
         setLive({});
+        setSandboxCards([]);
         setPhase('sending');
 
         let current = threadRef.current;
@@ -1005,6 +1295,7 @@ const useConversation = (base: string, onChanged?: () => void, nameOf?: (id: Age
         abortPoll();
         const mine = ++token.current;
         setActivity(null);
+        setSandboxCards(previous => previous.map(card => (card.running ? { ...card, running: false, status: 'cancelled' } : card)));
         if (!current || !runId) {
             setStream('');
             setPhase('idle');
@@ -1034,7 +1325,7 @@ const useConversation = (base: string, onChanged?: () => void, nameOf?: (id: Age
     }, []);
 
     const delegations = useMemo(() => mergeDelegations(children, live), [children, live]);
-    return { thread, messages, phase, stream, activity, error, flash, children, parent, delegations, setError, open, reset, send, cancel, applyThread };
+    return { thread, messages, phase, stream, activity, error, flash, children, parent, delegations, sandboxCards, sandboxRefresh, setError, open, reset, send, cancel, applyThread };
 };
 
 const deriveAvatarState = (input: { configured: boolean | null; phase: Phase; activity: string | null; error: string | null; flash: boolean }): AvatarState => {
@@ -1088,6 +1379,8 @@ const readableAccent = (accent: string, background: string = T.canvas): string =
 const GLOBAL_CSS = `
 @keyframes sai-pulse{0%,100%{opacity:.45}50%{opacity:1}}
 @keyframes sai-pop{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes sai-spin{to{transform:rotate(360deg)}}
+.sai-spin{animation:sai-spin .9s linear infinite}
 .sai-pulse{animation:sai-pulse 1.4s ease-in-out infinite}
 .sai-pop{animation:sai-pop .16s ease-out}
 @keyframes sai-breathe{50%{transform:translateY(-2%) scale(1.018)}}
@@ -1164,7 +1457,7 @@ const GLOBAL_CSS = `
 .sai-chip{min-height:36px}
 }
 @media (prefers-reduced-motion: reduce){
-.sai-pulse,.sai-pop,.sai-breathe,.sai-halo,.sai-ring,.sai-glow,.sai-drawer,.sai-shimmer{animation:none}
+.sai-pulse,.sai-pop,.sai-breathe,.sai-halo,.sai-ring,.sai-glow,.sai-drawer,.sai-shimmer,.sai-spin{animation:none}
 .sai-progress,.sai-touch,.sai-icon-btn,.sai-newchat,.sai-char-chip,.sai-footer-btn,.sai-row,.sai-row-actions,.sai-msg-actions,.sai-copy-btn,.sai-prompt-row,.sai-composer,.sai-chip,.sai-menu-item,.sai-group-header{transition:none}
 .sai-touch:is(:hover,:focus-visible,:active){transform:none}
 }
@@ -1234,6 +1527,12 @@ const ICON = {
     more: 'M5 12h.01M12 12h.01M19 12h.01',
     edit: 'M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z',
     link: 'M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71',
+    terminal: 'M4 17l6-6-6-6M12 19h8',
+    file: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6',
+    download: 'M12 3v12M7 10l5 5 5-5M5 21h14',
+    upload: 'M12 21V9M7 14l5-5 5 5M5 3h14',
+    refresh: 'M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6',
+    image: 'M3 5h18v14H3zM8.5 11a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3zM21 15l-5-5L5 21',
 };
 
 const menuItemStyle: CSSProperties = {
@@ -1312,6 +1611,297 @@ const StatusPill = ({ status, loading }: { status: Status | null; loading: boole
             <span style={{ width: 7, height: 7, borderRadius: '50%', background: color }} />
             {text}
         </span>
+    );
+};
+
+/* ---- Sandbox workspace pill + popover ---- */
+
+const useSandboxState = (base: string, threadId: string | null, active: boolean, refreshKey = '') => {
+    const [sandbox, setSandbox] = useState<SandboxState | null>(null);
+    const [loading, setLoading] = useState(false);
+    const refresh = useCallback(async (): Promise<SandboxState | null> => {
+        if (!base || !threadId || !active) {
+            setSandbox(null);
+            return null;
+        }
+        setLoading(true);
+        const result = await api(`${base}/threads/${enc(threadId)}/sandbox`);
+        const parsed = result.ok ? parseSandboxState(result.body) : null;
+        setSandbox(parsed);
+        setLoading(false);
+        return parsed;
+    }, [base, threadId, active]);
+    useEffect(() => {
+        if (!threadId || !active) {
+            setSandbox(null);
+            return undefined;
+        }
+        void refresh();
+        return undefined;
+    }, [threadId, active, refresh, refreshKey]);
+    useEffect(() => {
+        if (!threadId || !active) return undefined;
+        const timer = window.setInterval(() => { void refresh(); }, 20_000);
+        return () => window.clearInterval(timer);
+    }, [threadId, active, refresh]);
+    return { sandbox, loading, refresh };
+};
+
+type SandboxPillProps = {
+    base: string;
+    thread: Thread | null;
+    available: boolean;
+    onThreadUpdated?: (thread: Thread) => void;
+    onChanged?: () => void;
+    refreshKey?: string;
+};
+
+const SandboxPill = ({ base, thread, available, onThreadUpdated, onChanged, refreshKey = '' }: SandboxPillProps) => {
+    const threadId = thread?.id ?? null;
+    const enabled = thread?.sandbox_enabled === true;
+    const visible = Boolean(thread && (available || enabled));
+    const active = Boolean(visible && threadId);
+    const { sandbox, loading, refresh } = useSandboxState(base, threadId, active, refreshKey);
+    const [open, setOpen] = useState(false);
+    const [pos, setPos] = useState<{ right: number; top: number } | null>(null);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState<string | null>(null);
+    const [confirmReset, setConfirmReset] = useState(false);
+    const [, setTick] = useState(0);
+    const buttonRef = useRef<HTMLButtonElement | null>(null);
+    const panelRef = useRef<HTMLDivElement | null>(null);
+    const dialogTitleId = useId();
+
+    useEffect(() => {
+        setOpen(false);
+        setConfirmReset(false);
+        setError(null);
+    }, [threadId]);
+
+    useEffect(() => {
+        if (!open) return undefined;
+        const place = () => {
+            const rect = buttonRef.current?.getBoundingClientRect();
+            if (!rect) return;
+            setPos({
+                right: Math.max(8, window.innerWidth - rect.right),
+                top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 350)),
+            });
+        };
+        place();
+        const onPointerDown = (event: MouseEvent) => {
+            const target = event.target;
+            if (!(target instanceof Node)) return;
+            if (panelRef.current?.contains(target) || buttonRef.current?.contains(target)) return;
+            setOpen(false);
+        };
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key !== 'Escape') return;
+            if (confirmReset) {
+                if (!busy) setConfirmReset(false);
+                return;
+            }
+            setOpen(false);
+            buttonRef.current?.focus();
+        };
+        document.addEventListener('mousedown', onPointerDown, true);
+        document.addEventListener('keydown', onKeyDown);
+        window.addEventListener('resize', place);
+        return () => {
+            document.removeEventListener('mousedown', onPointerDown, true);
+            document.removeEventListener('keydown', onKeyDown);
+            window.removeEventListener('resize', place);
+        };
+    }, [open, confirmReset, busy]);
+
+    useEffect(() => {
+        if (!open) return undefined;
+        const timer = window.setInterval(() => setTick(value => value + 1), 30_000);
+        return () => window.clearInterval(timer);
+    }, [open]);
+
+    if (!visible || !thread) return null;
+
+    const status: SandboxStatus = enabled ? (sandbox?.status ?? (loading ? 'creating' : 'off')) : 'off';
+    const tone = status === 'creating' || status === 'deleting' ? 'blue' : status === 'running' ? 'green' : status === 'stopped' ? 'amber' : status === 'error' ? 'red' : 'off';
+    const color = tone === 'green' ? T.ok : tone === 'amber' ? T.warn : tone === 'red' ? T.danger : tone === 'blue' ? '#60a5fa' : T.dim;
+    const label = status === 'creating' ? 'Starting'
+        : status === 'deleting' ? 'Resetting'
+        : status === 'running' ? 'Running'
+        : status === 'stopped' ? 'Stopped'
+        : status === 'error' ? 'Error'
+        : 'Sandbox Off';
+
+    const toggle = async (next: boolean) => {
+        if (busy) return;
+        setBusy(true);
+        setError(null);
+        const result = await api(`${base}/threads/${enc(thread.id)}/sandbox`, { method: 'PUT', body: { enabled: next } });
+        if (!result.ok) {
+            setError(errorCode(result));
+            setBusy(false);
+            return;
+        }
+        const updated = isRecord(result.body) && isRecord(result.body.thread) ? parseThread(result.body.thread) : null;
+        onThreadUpdated?.(updated ?? { ...thread, sandbox_enabled: next });
+        await refresh();
+        onChanged?.();
+        setBusy(false);
+    };
+
+    const wipe = async () => {
+        if (busy) return;
+        setBusy(true);
+        setError(null);
+        const result = await api(`${base}/threads/${enc(thread.id)}/sandbox`, { method: 'DELETE' });
+        if (!result.ok) {
+            setError(errorCode(result));
+            setBusy(false);
+            return;
+        }
+        setConfirmReset(false);
+        await refresh();
+        onChanged?.();
+        setBusy(false);
+    };
+
+    const diskBytes = sandbox?.diskBytes ?? 0;
+    const diskLimit = sandbox?.diskLimitBytes ?? null;
+    const usagePercent = diskLimit && diskLimit > 0 ? Math.max(0, Math.min(100, (diskBytes / diskLimit) * 100)) : 0;
+    const usageText = diskLimit && diskLimit > 0 ? `${formatBytes(diskBytes)} / ${formatBytes(diskLimit)}` : formatBytes(diskBytes);
+    const countdown = sandbox?.expiresAt ? countdownLabel(sandbox.expiresAt) : null;
+
+    return (
+        <>
+            <button
+                ref={buttonRef}
+                type="button"
+                className="sai-chip"
+                aria-haspopup="dialog"
+                aria-expanded={open}
+                aria-label={`Sandbox: ${label}`}
+                title={`Sandbox: ${label}`}
+                onClick={() => {
+                    setError(null);
+                    const rect = buttonRef.current?.getBoundingClientRect();
+                    if (rect) {
+                        setPos({
+                            right: Math.max(8, window.innerWidth - rect.right),
+                            top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 350)),
+                        });
+                    }
+                    setOpen(value => !value);
+                }}
+                style={{
+                    display: 'inline-flex', alignItems: 'center', gap: 6, height: 30, padding: '0 9px', borderRadius: 999,
+                    border: `1px solid ${tone === 'off' ? T.borderHi : `${color}88`}`, background: tone === 'off' ? 'transparent' : `${color}18`,
+                    color: tone === 'off' ? T.muted : T.text, cursor: 'pointer', fontSize: 11.5, fontWeight: 600, whiteSpace: 'nowrap',
+                }}
+            >
+                <Icon path={ICON.terminal} size={13} />
+                {tone !== 'off' ? (
+                    status === 'creating' || status === 'deleting' || (loading && !sandbox)
+                        ? <span className="sai-spin" aria-hidden="true" style={{ width: 9, height: 9, borderRadius: '50%', border: `1.5px solid ${color}`, borderTopColor: 'transparent', flexShrink: 0 }} />
+                        : <span aria-hidden="true" style={{ width: 7, height: 7, borderRadius: '50%', background: color, flexShrink: 0 }} />
+                ) : null}
+                <span>{label}</span>
+            </button>
+
+            {open && pos ? (
+                <div
+                    ref={panelRef}
+                    role="dialog"
+                    aria-label="Sandbox workspace"
+                    className="sai-pop"
+                    style={{
+                        position: 'fixed', right: pos.right, top: pos.top, zIndex: 100, width: 'min(320px, calc(100vw - 16px))',
+                        boxSizing: 'border-box', padding: 14, display: 'flex', flexDirection: 'column', gap: 11,
+                        background: '#18181b', border: `1px solid ${T.borderHi}`, borderRadius: 14,
+                        boxShadow: '0 18px 48px rgba(0,0,0,.6), 0 2px 8px rgba(0,0,0,.45)',
+                    }}
+                >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                        <span style={{ fontSize: 12.5, fontWeight: 650, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <Icon path={ICON.terminal} size={14} /> Sandbox workspace
+                        </span>
+                        <button
+                            type="button"
+                            role="switch"
+                            aria-checked={enabled}
+                            aria-label="Enable sandbox for this thread"
+                            disabled={busy || (!available && !enabled)}
+                            onClick={() => void toggle(!enabled)}
+                            style={{
+                                position: 'relative', width: 36, height: 20, padding: 0, borderRadius: 999, cursor: busy || (!available && !enabled) ? 'not-allowed' : 'pointer',
+                                border: `1px solid ${enabled ? T.ok : T.borderHi}`, background: enabled ? `${T.ok}38` : T.raised, opacity: busy || (!available && !enabled) ? 0.65 : 1,
+                            }}
+                        >
+                            <span aria-hidden="true" style={{
+                                position: 'absolute', top: 2, left: enabled ? 18 : 2, width: 14, height: 14, borderRadius: '50%',
+                                background: enabled ? T.ok : T.muted, transition: 'left .15s ease, background-color .15s ease',
+                            }} />
+                        </button>
+                    </div>
+                    <div style={{ fontSize: 11.5, color: T.muted, marginTop: -4 }}>
+                        {enabled ? 'Enabled for this thread — tools can use an isolated Linux workspace.' : available ? 'Off for this thread. Turn on to let the assistant run commands and generate files.' : 'The AI backend does not advertise sandbox support.'}
+                    </div>
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 11.5 }}>
+                            <span style={{ color: T.muted }}>Disk usage</span>
+                            <span style={{ color: T.text, fontVariantNumeric: 'tabular-nums' }}>{usageText}</span>
+                        </div>
+                        <div role="progressbar" aria-label="Sandbox disk usage" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(usagePercent)}
+                            style={{ height: 6, borderRadius: 999, background: T.raised, overflow: 'hidden' }}>
+                            <div style={{ width: `${usagePercent}%`, height: '100%', borderRadius: 999, background: usagePercent >= 90 ? T.warn : '#60a5fa', transition: 'width .3s ease' }} />
+                        </div>
+                        {countdown && countdown.text ? (
+                            <div title={countdown.title} style={{ fontSize: 11.5, color: T.muted }}>{countdown.text}</div>
+                        ) : null}
+                    </div>
+
+                    <p style={{ margin: 0, fontSize: 11.5, lineHeight: '17px', color: T.dim }}>
+                        Isolated Linux workspace. No access to Sidecar secrets or your local network. Outbound access is limited to package registries and GitHub releases. Files are automatically deleted when the workspace expires.
+                    </p>
+
+                    {error ? <div role="alert" style={{ fontSize: 12, color: '#fca5a5' }}>{errorCopy(error)}</div> : null}
+
+                    <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setConfirmReset(true)}
+                        style={{
+                            alignSelf: 'flex-start', display: 'inline-flex', alignItems: 'center', gap: 6, minHeight: 30, padding: '0 10px',
+                            borderRadius: 8, border: '1px solid rgba(248,113,113,.42)', background: 'rgba(248,113,113,.12)',
+                            color: '#fca5a5', fontSize: 12, fontWeight: 600, cursor: busy ? 'not-allowed' : 'pointer', opacity: busy ? 0.65 : 1,
+                        }}
+                    >
+                        <Icon path={ICON.trash} size={13} /> Reset workspace
+                    </button>
+                </div>
+            ) : null}
+
+            {confirmReset ? (
+                <div
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby={dialogTitleId}
+                    onMouseDown={event => { if (event.target === event.currentTarget && !busy) setConfirmReset(false); }}
+                    style={{ position: 'fixed', inset: 0, zIndex: 110, display: 'grid', placeItems: 'center', padding: 16, background: 'rgba(0,0,0,.62)' }}
+                >
+                    <div style={{ width: 'min(400px, 100%)', boxSizing: 'border-box', padding: 18, background: T.card, border: `1px solid ${T.borderHi}`, borderRadius: 16, boxShadow: '0 24px 60px rgba(0,0,0,.6)' }}>
+                        <div id={dialogTitleId} style={{ fontSize: 15, fontWeight: 650, marginBottom: 8 }}>Reset workspace</div>
+                        <p style={{ margin: 0, fontSize: 13, lineHeight: '19px', color: T.muted }}>
+                            Wipe all files and installed packages in this thread’s workspace? This cannot be undone.
+                        </p>
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
+                            <button type="button" className="app-secondary-button" disabled={busy} onClick={() => setConfirmReset(false)}>Cancel</button>
+                            <button type="button" className="app-danger-button" disabled={busy} onClick={() => void wipe()}>{busy ? 'Wiping…' : 'Wipe workspace'}</button>
+                        </div>
+                    </div>
+                </div>
+            ) : null}
+        </>
     );
 };
 
@@ -1547,6 +2137,9 @@ type TranscriptProps = {
     phase: Phase;
     compact?: boolean;
     delegations?: readonly DelegationItem[];
+    sandboxCards?: readonly SandboxCommand[];
+    base?: string;
+    threadId?: string | null;
     onOpenThread?: (threadId: string) => void;
 };
 
@@ -1581,7 +2174,168 @@ const CopyButton = ({ text, compact = false }: { text: string; compact?: boolean
     );
 };
 
-const Transcript = ({ agent, lookup, messages, stream, activity, phase, compact = false, delegations = [], onOpenThread }: TranscriptProps) => {
+/* ---- Inline sandbox_exec command cards ---- */
+
+const smallCardButton: CSSProperties = {
+    display: 'inline-flex', alignItems: 'center', gap: 3, height: 22, padding: '0 6px', background: 'transparent',
+    border: 0, borderRadius: 6, color: T.muted, cursor: 'pointer', fontSize: 10.5, fontWeight: 600, fontFamily: 'inherit',
+};
+
+const OutputBlock = ({ label, text }: { label: 'stdout' | 'stderr'; text: string }) => {
+    const [showAll, setShowAll] = useState(false);
+    const [copied, setCopied] = useState(false);
+    const timer = useRef<number | undefined>(undefined);
+    useEffect(() => () => window.clearTimeout(timer.current), []);
+    useEffect(() => { setShowAll(false); }, [text]);
+    const normalized = text.replace(/\r\n/g, '\n');
+    const lines = normalized.split('\n');
+    let preview = lines.slice(0, 12).join('\n');
+    if (preview.length > 4096) preview = preview.slice(0, 4096);
+    const truncated = preview.length < normalized.length || lines.length > 12;
+    const shown = showAll ? normalized : preview;
+    const copy = async () => {
+        try {
+            await navigator.clipboard.writeText(normalized);
+            setCopied(true);
+            window.clearTimeout(timer.current);
+            timer.current = window.setTimeout(() => setCopied(false), 1500);
+        } catch { /* clipboard unavailable */ }
+    };
+    return (
+        <div style={{ minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '4px 9px', background: T.panel, borderTop: `1px solid ${T.hairline}` }}>
+                <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: '.06em', textTransform: 'uppercase', color: label === 'stderr' ? '#fca5a5' : T.muted }}>{label}</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                    {truncated ? (
+                        <button type="button" className="sai-copy-btn" onClick={() => setShowAll(value => !value)} style={smallCardButton}>
+                            {showAll ? 'Show less' : 'Show more'}
+                        </button>
+                    ) : null}
+                    <button type="button" className="sai-copy-btn" onClick={() => void copy()} aria-label={copied ? `Copied ${label}` : `Copy ${label}`} style={{ ...smallCardButton, color: copied ? T.ok : T.muted }}>
+                        <Icon path={copied ? ICON.check : ICON.copy} size={11} /> {copied ? 'Copied' : 'Copy'}
+                    </button>
+                </div>
+            </div>
+            <pre className="sai-scroll" style={{
+                margin: 0, padding: '7px 9px', maxHeight: showAll ? 260 : 170, overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere',
+                fontSize: 11.5, lineHeight: '17px', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', color: T.text, background: T.bg,
+            }}>{shown || '\u00a0'}</pre>
+            {truncated ? (
+                <div style={{ padding: '3px 9px 6px', fontSize: 10.5, color: T.dim }}>
+                    {showAll ? `Full output · ${lines.length} lines · ${normalized.length} chars` : `Truncated · showing first 12 lines / 4 KB of ${lines.length} lines (${normalized.length} chars)`}
+                </div>
+            ) : null}
+        </div>
+    );
+};
+
+const SandboxCommandCard = ({ card, base, threadId, compact = false }: { card: SandboxCommand; base: string; threadId: string | null; compact?: boolean }) => {
+    const failed = !card.running && (
+        (card.exitCode !== null && card.exitCode !== 0)
+        || card.status === 'failed' || card.status === 'error' || card.status === 'timeout' || card.status === 'denied'
+    );
+    const cancelled = !card.running && card.status === 'cancelled';
+    const [expandedOverride, setExpandedOverride] = useState<boolean | null>(null);
+    const expanded = expandedOverride ?? failed;
+    const files = threadId ? card.generatedFiles : [];
+    const success = !failed && !cancelled && (card.exitCode === 0 || card.status === 'ok' || card.status === 'completed' || (!card.running && card.exitCode === null));
+    const badgeColor = failed ? '#fca5a5' : cancelled ? T.warn : T.ok;
+    const badgeBorder = failed ? 'rgba(248,113,113,.48)' : cancelled ? 'rgba(251,191,36,.48)' : 'rgba(52,211,153,.42)';
+    const badgeBg = failed ? 'rgba(248,113,113,.14)' : cancelled ? 'rgba(251,191,36,.14)' : 'rgba(52,211,153,.14)';
+    const badgeText = card.exitCode !== null ? `Exit ${card.exitCode}`
+        : card.status === 'ok' || card.status === 'completed' ? 'Done'
+        : card.status === 'cancelled' ? 'Cancelled'
+        : card.status ? card.status.replace(/_/g, ' ')
+        : success ? 'Done' : 'Failed';
+    const commandText = card.command || (card.running ? 'Running command…' : card.title || 'sandbox_exec');
+    return (
+        <article
+            data-sandbox-command={card.callId}
+            data-sandbox-running={card.running ? 'true' : 'false'}
+            style={{
+                border: `1px solid ${failed ? 'rgba(248,113,113,.42)' : T.borderHi}`, borderRadius: 10,
+                background: compact ? T.panel : T.card, overflow: 'hidden', minWidth: 0,
+            }}
+        >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 7, padding: '7px 8px', minWidth: 0 }}>
+                <span aria-hidden="true" style={{ display: 'inline-flex', flexShrink: 0, color: failed ? '#fca5a5' : T.muted }}><Icon path={ICON.terminal} size={14} /></span>
+                <code title={card.command || card.title} style={{
+                    flex: 1, minWidth: 0, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 11.5,
+                    lineHeight: '16px', color: T.text, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere',
+                }}>{commandText}</code>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                    {card.running ? (
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 10.5, fontWeight: 600, color: '#93c5fd' }}>
+                            <span className="sai-spin" aria-hidden="true" style={{ width: 9, height: 9, borderRadius: '50%', border: '1.5px solid #60a5fa', borderTopColor: 'transparent' }} />
+                            Running
+                        </span>
+                    ) : (
+                        <span style={{ fontSize: 10.5, fontWeight: 700, padding: '2px 7px', borderRadius: 999, border: `1px solid ${badgeBorder}`, background: badgeBg, color: badgeColor, whiteSpace: 'nowrap' }}>
+                            {badgeText}
+                        </span>
+                    )}
+                    {card.durationMs !== null ? (
+                        <span style={{ fontSize: 10.5, color: T.dim, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>{formatDuration(card.durationMs)}</span>
+                    ) : null}
+                    <button
+                        type="button"
+                        className="sai-icon-btn"
+                        onClick={() => setExpandedOverride(!expanded)}
+                        aria-label={expanded ? 'Collapse command output' : 'Expand command output'}
+                        aria-expanded={expanded}
+                        style={{ width: 24, height: 24, display: 'grid', placeItems: 'center', padding: 0, background: 'transparent', border: 0, borderRadius: 6, color: T.muted, cursor: 'pointer', flexShrink: 0 }}
+                    >
+                        <Icon path={expanded ? ICON.chevronDown : ICON.chevronRight} size={13} />
+                    </button>
+                </div>
+            </div>
+            {expanded ? (
+                <div style={{ borderTop: `1px solid ${T.hairline}`, background: T.bg, minWidth: 0 }}>
+                    {card.stdout ? <OutputBlock label="stdout" text={card.stdout} /> : null}
+                    {card.stderr ? <OutputBlock label="stderr" text={card.stderr} /> : null}
+                    {!card.stdout && !card.stderr ? (
+                        <div style={{ padding: '9px 10px', fontSize: 11.5, color: T.muted }}>{card.running ? 'Waiting for output…' : 'No output.'}</div>
+                    ) : null}
+                </div>
+            ) : null}
+            {files.length > 0 ? (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, padding: '7px 8px', borderTop: `1px solid ${T.hairline}`, background: compact ? T.panel : T.card }}>
+                    {files.map((file, index) => {
+                        const rel = relWorkspacePath(file);
+                        const href = sandboxDownloadUrl(base, threadId!, rel || file);
+                        return (
+                            <a
+                                key={`${file}:${index}`}
+                                href={href}
+                                download={fileBaseName(file)}
+                                title={fullWorkspacePath(file)}
+                                className="sai-chip"
+                                style={{
+                                    display: 'inline-flex', alignItems: 'center', gap: 4, maxWidth: '100%', padding: '3px 8px', borderRadius: 999,
+                                    border: `1px solid ${T.borderHi}`, color: T.text, textDecoration: 'none', fontSize: 11, background: T.panel,
+                                }}
+                            >
+                                <Icon path={ICON.download} size={11} />
+                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{fileBaseName(file)}</span>
+                            </a>
+                        );
+                    })}
+                </div>
+            ) : null}
+        </article>
+    );
+};
+
+const SandboxCommandCards = ({ cards, base, threadId, compact = false }: { cards: readonly SandboxCommand[]; base: string; threadId: string | null; compact?: boolean }) => {
+    if (cards.length === 0) return null;
+    return (
+        <section aria-label="Sandbox commands" data-testid="sandbox-commands" style={{ display: 'flex', flexDirection: 'column', gap: compact ? 8 : 10, minWidth: 0 }}>
+            {cards.map(card => <SandboxCommandCard key={card.key} card={card} base={base} threadId={threadId} compact={compact} />)}
+        </section>
+    );
+};
+
+const Transcript = ({ agent, lookup, messages, stream, activity, phase, compact = false, delegations = [], sandboxCards = [], base = DEFAULT_API_BASE, threadId = null, onOpenThread }: TranscriptProps) => {
     const narrow = useNarrow();
     const endRef = useRef<HTMLDivElement | null>(null);
     const stickRef = useRef(true);
@@ -1684,6 +2438,7 @@ const Transcript = ({ agent, lookup, messages, stream, activity, phase, compact 
                 );
             })}
             <DelegationCards items={trailingDelegations} lookup={lookup} onOpen={onOpenThread} compact={compact} />
+            <SandboxCommandCards cards={sandboxCards} base={base} threadId={threadId} compact={compact} />
             {busy ? (
                 <div className="sai-pop" style={{ display: 'flex', gap: faceGap, alignItems: 'flex-start', minWidth: 0 }}>
                     <AgentAvatar agent={agent} state={activity || stream ? 'working' : 'thinking'} size={compact ? 28 : 32} />
@@ -1932,7 +2687,7 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
     const agent = activeAgent(roster, chosenId);
     const agentId = agent.id;
     const conversation = useConversation(base, undefined, id => lookup(id).displayName);
-    const { open: openThread, reset, thread } = conversation;
+    const { open: openThread, reset, thread, applyThread } = conversation;
     const loadedFor = useRef<AgentId | null>(null);
     const launcherRef = useRef<HTMLButtonElement | null>(null);
     const pageContext = useMemo(() => parsePageContext(currentPath), [currentPath]);
@@ -2039,8 +2794,15 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
                         </div>
                     )}
 
-                    <div style={{ display: 'flex', flexShrink: 0, alignItems: 'center', gap: 6, padding: '5px 12px', borderBottom: `1px solid ${T.border}` }}>
+                    <div style={{ display: 'flex', flexShrink: 0, flexWrap: 'wrap', alignItems: 'center', gap: 6, padding: '5px 12px', borderBottom: `1px solid ${T.border}` }}>
                         <StatusPill status={status} loading={loading} />
+                        <SandboxPill
+                            base={base}
+                            thread={thread}
+                            available={status?.sandboxAvailable === true}
+                            onThreadUpdated={applyThread}
+                            refreshKey={`${conversation.sandboxRefresh}:${conversation.phase}`}
+                        />
                         {pageContext ? (
                             <button
                                 type="button"
@@ -2066,7 +2828,7 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
                                 <PromptChips agent={agent} compact onPick={send} />
                             </div>
                         ) : (
-                            <Transcript agent={agent} lookup={lookup} messages={conversation.messages} stream={conversation.stream} activity={conversation.activity} phase={conversation.phase} compact delegations={conversation.delegations} />
+                            <Transcript agent={agent} lookup={lookup} messages={conversation.messages} stream={conversation.stream} activity={conversation.activity} phase={conversation.phase} compact delegations={conversation.delegations} sandboxCards={conversation.sandboxCards} base={base} threadId={thread?.id ?? null} />
                         )}
                     </div>
 
@@ -2082,9 +2844,16 @@ const AiOverlayInner = ({ currentPath = '', apiBase }: OverlayProps) => {
                             accent={agent.accentColor}
                             placeholder={`Message ${agent.displayName}…`}
                         />
-                        <a href={PAGE_HREF} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: '#7dd3fc', textDecoration: 'none' }}>
-                            <Icon path={ICON.expand} size={12} /> Open full workspace
-                        </a>
+                        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                            <a href={PAGE_HREF} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: '#7dd3fc', textDecoration: 'none' }}>
+                                <Icon path={ICON.expand} size={12} /> Open full workspace
+                            </a>
+                            {thread && thread.sandbox_enabled ? (
+                                <a href={threadFilesHref(thread.id)} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: '#7dd3fc', textDecoration: 'none' }}>
+                                    <Icon path={ICON.folder} size={12} /> View all files
+                                </a>
+                            ) : null}
+                        </div>
                     </div>
                 </section>
             ) : null}
@@ -3129,9 +3898,441 @@ type ContextMenuState =
     | { kind: 'thread'; threadId: string; x: number; y: number }
     | { kind: 'group'; groupId: string; x: number; y: number };
 
+/* ---- Workspace Files panel (full workspace) ---- */
+
+const IMAGE_FILE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'gif', 'webp'];
+const TEXT_FILE_EXTENSIONS = [
+    'txt', 'md', 'markdown', 'json', 'jsonl', 'js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'py', 'sh', 'bash', 'zsh',
+    'yml', 'yaml', 'toml', 'ini', 'conf', 'cfg', 'env', 'csv', 'tsv', 'log', 'xml', 'html', 'htm', 'css', 'scss',
+    'sql', 'rs', 'go', 'java', 'c', 'h', 'cpp', 'hpp', 'cs', 'rb', 'php', 'vue', 'svelte', 'diff', 'patch',
+];
+
+const fileExtensionOf = (path: string): string => {
+    const name = fileBaseName(path).toLowerCase();
+    const index = name.lastIndexOf('.');
+    return index > 0 ? name.slice(index + 1) : '';
+};
+
+const previewKindOf = (path: string, size: number): 'image' | 'json' | 'text' | 'other' => {
+    const ext = fileExtensionOf(path);
+    if (IMAGE_FILE_EXTENSIONS.includes(ext)) return 'image';
+    if (ext === 'json') return 'json';
+    if (TEXT_FILE_EXTENSIONS.includes(ext)) return 'text';
+    if (ext === '' && size <= 131_072) return 'text';
+    return 'other';
+};
+
+const readFileAsBase64 = (file: File): Promise<string> => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+        const value = typeof reader.result === 'string' ? reader.result : '';
+        const comma = value.indexOf(',');
+        resolve(comma >= 0 ? value.slice(comma + 1) : value);
+    };
+    reader.onerror = () => reject(new Error('read_failed'));
+    reader.readAsDataURL(file);
+});
+
+type PreviewState =
+    | { kind: 'loading' }
+    | { kind: 'text'; text: string; truncated: boolean; json: boolean }
+    | { kind: 'image'; url: string }
+    | { kind: 'other' }
+    | { kind: 'error'; message: string };
+
+const SandboxFilePreview = ({ file, fullPath, downloadUrl, onClose }: {
+    file: SandboxFileEntry;
+    fullPath: string;
+    downloadUrl: string;
+    onClose: () => void;
+}) => {
+    const rel = relWorkspacePath(file.path);
+    const previewKind = previewKindOf(rel, file.size);
+    const [state, setState] = useState<PreviewState>({ kind: 'loading' });
+    const [copied, setCopied] = useState(false);
+    const timer = useRef<number | undefined>(undefined);
+    useEffect(() => () => window.clearTimeout(timer.current), []);
+    useEffect(() => { setState({ kind: 'loading' }); }, [downloadUrl]);
+    useEffect(() => {
+        let cancelled = false;
+        let objectUrl: string | null = null;
+        if (previewKind === 'other') {
+            setState({ kind: 'other' });
+            return undefined;
+        }
+        const load = async () => {
+            setState({ kind: 'loading' });
+            try {
+                const response = await fetch(downloadUrl, { credentials: 'same-origin', cache: 'no-store' });
+                if (cancelled) return;
+                if (!response.ok) {
+                    setState({ kind: 'error', message: errorCopy(response.status === 404 ? 'not_found' : 'unavailable') });
+                    return;
+                }
+                if (previewKind === 'image') {
+                    const blob = await response.blob();
+                    if (cancelled) return;
+                    objectUrl = URL.createObjectURL(blob);
+                    setState({ kind: 'image', url: objectUrl });
+                    return;
+                }
+                const raw = await response.text();
+                if (cancelled) return;
+                if (previewKind === 'json') {
+                    try {
+                        const pretty = JSON.stringify(JSON.parse(raw), null, 2);
+                        const truncated = pretty.length > 200_000;
+                        setState({ kind: 'text', text: truncated ? pretty.slice(0, 200_000) : pretty, truncated, json: true });
+                    } catch {
+                        const truncated = raw.length > 200_000;
+                        setState({ kind: 'text', text: truncated ? raw.slice(0, 200_000) : raw, truncated, json: true });
+                    }
+                    return;
+                }
+                const truncated = raw.length > 200_000;
+                setState({ kind: 'text', text: truncated ? raw.slice(0, 200_000) : raw, truncated, json: false });
+            } catch {
+                if (!cancelled) setState({ kind: 'error', message: errorCopy('unavailable') });
+            }
+        };
+        void load();
+        return () => {
+            cancelled = true;
+            if (objectUrl) URL.revokeObjectURL(objectUrl);
+        };
+    }, [downloadUrl, previewKind]);
+
+    const copyPath = async () => {
+        try {
+            await navigator.clipboard.writeText(fullPath);
+            setCopied(true);
+            window.clearTimeout(timer.current);
+            timer.current = window.setTimeout(() => setCopied(false), 1500);
+        } catch { /* clipboard unavailable */ }
+    };
+
+    const actionStyle: CSSProperties = {
+        display: 'inline-flex', alignItems: 'center', gap: 4, height: 26, padding: '0 7px', borderRadius: 7,
+        border: `1px solid ${T.borderHi}`, background: T.card, color: T.text, textDecoration: 'none',
+        fontSize: 11, fontWeight: 600, cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0,
+    };
+
+    return (
+        <div data-testid="sandbox-file-preview" style={{ flexShrink: 0, borderBottom: `1px solid ${T.border}`, background: T.bg, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 5, padding: '8px 9px', background: T.panel, minWidth: 0 }}>
+                <span title={fullPath} style={{ flex: 1, minWidth: 0, fontSize: 12, fontWeight: 600, color: T.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {fileBaseName(file.path)}
+                </span>
+                <button type="button" className="sai-copy-btn" onClick={() => void copyPath()} title={`Copy ${fullPath}`} style={{ ...actionStyle, color: copied ? T.ok : T.text }}>
+                    <Icon path={copied ? ICON.check : ICON.copy} size={11} /> {copied ? 'Copied' : 'Copy path'}
+                </button>
+                <a href={downloadUrl} download={fileBaseName(file.path)} title={`Download ${fullPath}`} style={actionStyle}>
+                    <Icon path={ICON.download} size={12} /> Download
+                </a>
+                <button type="button" className="sai-icon-btn" onClick={onClose} aria-label="Close preview" title="Close preview" style={{ width: 26, height: 26, display: 'grid', placeItems: 'center', padding: 0, background: 'transparent', border: 0, borderRadius: 7, color: T.muted, cursor: 'pointer', flexShrink: 0 }}>
+                    <Icon path={ICON.close} size={13} />
+                </button>
+            </div>
+            <div title={fullPath} style={{ padding: '0 10px 6px', fontSize: 10.5, color: T.dim, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {fullPath}
+            </div>
+            <div className="sai-scroll" style={{ maxHeight: 250, overflow: 'auto', padding: '0 10px 10px', minHeight: 54 }}>
+                {state.kind === 'loading' ? <div style={{ fontSize: 11.5, color: T.muted, padding: '6px 0' }}>Loading preview…</div> : null}
+                {state.kind === 'error' ? <div role="alert" style={{ fontSize: 11.5, color: '#fca5a5', padding: '6px 0' }}>{state.message}</div> : null}
+                {state.kind === 'other' ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 8, padding: '6px 0', fontSize: 11.5, color: T.muted }}>
+                        <span>Preview not available for this file type.</span>
+                        <a href={downloadUrl} download={fileBaseName(file.path)} style={actionStyle}><Icon path={ICON.download} size={12} /> Download {fileBaseName(file.path)}</a>
+                    </div>
+                ) : null}
+                {state.kind === 'image' ? (
+                    <img src={state.url} alt={fileBaseName(file.path)} style={{ display: 'block', maxWidth: '100%', maxHeight: 220, margin: '2px auto 0', objectFit: 'contain', borderRadius: 8, background: T.panel, border: `1px solid ${T.hairline}` }} />
+                ) : null}
+                {state.kind === 'text' ? (
+                    <>
+                        <pre className="sai-scroll" aria-label={state.json ? 'Formatted JSON preview' : 'File preview'} style={{
+                            margin: 0, padding: 8, borderRadius: 8, background: T.panel, border: `1px solid ${T.hairline}`,
+                            whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 11.5, lineHeight: '17px',
+                            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', color: T.text,
+                        }}>{state.text}</pre>
+                        {state.truncated ? <div style={{ marginTop: 4, fontSize: 10.5, color: T.dim }}>Preview truncated · download the file to see everything.</div> : null}
+                    </>
+                ) : null}
+            </div>
+        </div>
+    );
+};
+
+const SandboxFileRow = ({ file, label, fullPath, downloadUrl, active, indent, onSelect }: {
+    file: SandboxFileEntry;
+    label: string;
+    fullPath: string;
+    downloadUrl?: string;
+    active: boolean;
+    indent: number;
+    onSelect: (file: SandboxFileEntry) => void;
+}) => (
+    <div className="sai-row" style={{ display: 'flex', alignItems: 'center', gap: 2, borderRadius: 8, background: active ? 'rgba(255,255,255,.06)' : undefined, minWidth: 0 }}>
+        <button
+            type="button"
+            onClick={() => { if (!file.isDir) onSelect(file); }}
+            title={fullPath}
+            aria-current={active ? 'true' : undefined}
+            aria-label={`${file.isDir ? 'Folder' : 'File'} ${fullPath}`}
+            style={{
+                flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 7, minHeight: 34,
+                padding: `5px 6px 5px ${8 + indent}px`, background: 'transparent', border: 0, borderRadius: 8,
+                color: T.text, cursor: file.isDir ? 'default' : 'pointer', textAlign: 'left', fontSize: 12,
+            }}
+        >
+            <span aria-hidden="true" style={{ display: 'inline-flex', flexShrink: 0, color: file.isDir ? T.warn : T.muted }}>
+                <Icon path={file.isDir ? ICON.folder : ICON.file} size={13} />
+            </span>
+            <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 11.5 }}>{label}</span>
+            {file.isDir ? null : <span style={{ flexShrink: 0, fontSize: 10.5, color: T.dim, fontVariantNumeric: 'tabular-nums' }}>{formatBytes(file.size)}</span>}
+        </button>
+        {!file.isDir && downloadUrl ? (
+            <a
+                href={downloadUrl}
+                download={fileBaseName(file.path)}
+                title={`Download ${fullPath}`}
+                aria-label={`Download ${fileBaseName(file.path)}`}
+                className="sai-icon-btn"
+                style={{ width: 24, height: 24, display: 'grid', placeItems: 'center', marginRight: 4, borderRadius: 6, color: T.muted, textDecoration: 'none', flexShrink: 0 }}
+            >
+                <Icon path={ICON.download} size={12} />
+            </a>
+        ) : null}
+    </div>
+);
+
+type WorkspaceFilesPanelProps = {
+    base: string;
+    threadId: string | null;
+    refreshKey: string;
+    onClose: () => void;
+    onChanged?: () => void;
+};
+
+const WorkspaceFilesPanel = ({ base, threadId, refreshKey, onClose, onChanged }: WorkspaceFilesPanelProps) => {
+    const [listing, setListing] = useState<SandboxFileListing>({ files: [], diskBytes: 0, diskLimitBytes: null });
+    const [loading, setLoading] = useState(false);
+    const [error, setError] = useState<string | null>(null);
+    const [notice, setNotice] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+    const [uploading, setUploading] = useState(false);
+    const [selected, setSelected] = useState<SandboxFileEntry | null>(null);
+    const uploadRef = useRef<HTMLInputElement | null>(null);
+
+    const refresh = useCallback(async () => {
+        if (!threadId) {
+            setListing({ files: [], diskBytes: 0, diskLimitBytes: null });
+            setError(null);
+            return;
+        }
+        setLoading(true);
+        const result = await api(`${base}/threads/${enc(threadId)}/sandbox/files`);
+        if (result.ok) {
+            const parsed = parseSandboxFiles(result.body);
+            if (parsed) {
+                setListing(parsed);
+                setError(null);
+            } else {
+                setError('unavailable');
+            }
+        } else {
+            const code = errorCode(result);
+            if (code === 'not_found') {
+                setListing({ files: [], diskBytes: 0, diskLimitBytes: null });
+                setError(null);
+            } else {
+                setError(code);
+            }
+        }
+        setLoading(false);
+    }, [base, threadId]);
+
+    useEffect(() => { void refresh(); }, [refresh, refreshKey]);
+    useEffect(() => { setSelected(null); setNotice(null); }, [threadId]);
+
+    const entries = useMemo(() => {
+        const mapped = listing.files
+            .map(file => ({ file, rel: relWorkspacePath(file.path) }))
+            .filter(item => item.rel.length > 0)
+            .sort((a, b) => a.rel.localeCompare(b.rel));
+        return {
+            uploads: mapped.filter(item => item.rel === 'uploads' || item.rel.startsWith('uploads/')),
+            generated: mapped.filter(item => !(item.rel === 'uploads' || item.rel.startsWith('uploads/'))),
+        };
+    }, [listing.files]);
+
+    const uploadFile = async (file: File) => {
+        if (!threadId || uploading) return;
+        setUploading(true);
+        setNotice(null);
+        try {
+            const data = await readFileAsBase64(file);
+            const result = await api(`${base}/threads/${enc(threadId)}/sandbox/uploads`, { method: 'POST', body: { name: file.name, data } });
+            if (!result.ok) {
+                const code = errorCode(result);
+                setNotice({ tone: 'error', text: code === 'payload_too_large' ? 'That file is too large to upload.' : errorCopy(code) });
+            } else {
+                setNotice({ tone: 'ok', text: `Uploaded ${file.name}` });
+                await refresh();
+                onChanged?.();
+            }
+        } catch {
+            setNotice({ tone: 'error', text: 'Could not read that file.' });
+        }
+        setUploading(false);
+    };
+
+    const iconButton: CSSProperties = {
+        width: 26, height: 26, display: 'grid', placeItems: 'center', padding: 0, background: 'transparent',
+        border: 0, borderRadius: 7, color: T.muted, cursor: 'pointer', flexShrink: 0,
+    };
+
+    return (
+        <div role="region" aria-label="Workspace Files" style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, minWidth: 0, background: T.panel, color: T.text, fontFamily: 'inherit' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, height: 46, padding: '0 8px 0 12px', borderBottom: `1px solid ${T.border}`, flexShrink: 0, minWidth: 0 }}>
+                <span aria-hidden="true" style={{ display: 'inline-flex', flexShrink: 0, color: T.muted }}><Icon path={ICON.folder} size={15} /></span>
+                <h2 style={{ margin: 0, fontSize: 12.5, fontWeight: 650, flex: 1, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>Workspace Files</h2>
+                <button type="button" className="sai-icon-btn" onClick={() => void refresh()} aria-label="Refresh files" title="Refresh files" style={iconButton}>
+                    <Icon path={ICON.refresh} size={13} />
+                </button>
+                <button type="button" className="sai-icon-btn" onClick={onClose} aria-label="Close Workspace Files" title="Collapse files panel" style={iconButton}>
+                    <Icon path={ICON.chevronRight} size={14} />
+                </button>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 7, padding: '8px 10px', borderBottom: `1px solid ${T.border}`, flexShrink: 0, minWidth: 0 }}>
+                <input
+                    ref={uploadRef}
+                    type="file"
+                    aria-label="Upload file to workspace"
+                    style={{ display: 'none' }}
+                    onChange={event => {
+                        const file = event.target.files?.[0];
+                        if (file) void uploadFile(file);
+                        event.target.value = '';
+                    }}
+                />
+                <button
+                    type="button"
+                    onClick={() => uploadRef.current?.click()}
+                    disabled={!threadId || uploading}
+                    title="Upload a file to /workspace/uploads/"
+                    style={{
+                        display: 'inline-flex', alignItems: 'center', gap: 5, height: 30, padding: '0 10px', borderRadius: 8,
+                        border: `1px solid ${T.borderHi}`, background: T.card, color: T.text, fontSize: 11.5, fontWeight: 600,
+                        cursor: !threadId || uploading ? 'not-allowed' : 'pointer', opacity: !threadId || uploading ? 0.65 : 1, flexShrink: 0,
+                    }}
+                >
+                    <Icon path={ICON.upload} size={12} /> {uploading ? 'Uploading…' : 'Upload file'}
+                </button>
+                <span style={{ fontSize: 10.5, color: T.dim, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    /workspace/uploads/
+                </span>
+                {listing.diskLimitBytes && listing.diskLimitBytes > 0 ? (
+                    <span title="Workspace disk usage" style={{ marginLeft: 'auto', flexShrink: 0, fontSize: 10.5, color: T.dim, whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
+                        {formatBytes(listing.diskBytes)} / {formatBytes(listing.diskLimitBytes)}
+                    </span>
+                ) : null}
+            </div>
+            {notice ? (
+                <div role="status" style={{
+                    margin: '7px 9px 0', padding: '6px 8px', borderRadius: 8, fontSize: 11.5,
+                    border: `1px solid ${notice.tone === 'ok' ? '#064e3b' : '#7f1d1d99'}`,
+                    background: notice.tone === 'ok' ? '#022c2299' : '#450a0a66', color: notice.tone === 'ok' ? '#6ee7b7' : '#fca5a5',
+                }}>{notice.text}</div>
+            ) : null}
+            {selected && threadId ? (
+                <SandboxFilePreview
+                    file={selected}
+                    fullPath={fullWorkspacePath(selected.path)}
+                    downloadUrl={sandboxDownloadUrl(base, threadId, relWorkspacePath(selected.path) || selected.path)}
+                    onClose={() => setSelected(null)}
+                />
+            ) : null}
+            <div className="sai-scroll" style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '8px 6px 10px' }}>
+                {!threadId ? (
+                    <p style={{ margin: 0, padding: '10px 8px', fontSize: 12, lineHeight: '18px', color: T.muted }}>Open a conversation to see and upload workspace files.</p>
+                ) : error ? (
+                    <div style={{ padding: '10px 8px', display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}>
+                        <span role="alert" style={{ fontSize: 12, color: '#fca5a5' }}>{errorCopy(error)}</span>
+                        <button type="button" className="sai-footer-btn" onClick={() => void refresh()} style={{ padding: '4px 8px', borderRadius: 7, border: `1px solid ${T.borderHi}`, background: 'transparent', color: T.text, fontSize: 11.5, cursor: 'pointer' }}>Retry</button>
+                    </div>
+                ) : loading && listing.files.length === 0 ? (
+                    <p style={{ margin: 0, padding: '10px 8px', fontSize: 12, color: T.muted }}>Loading files…</p>
+                ) : entries.uploads.length === 0 && entries.generated.length === 0 ? (
+                    <p style={{ margin: 0, padding: '10px 8px', fontSize: 12, lineHeight: '18px', color: T.muted }}>No files yet. Upload a file or ask the assistant to write one.</p>
+                ) : (
+                    <>
+                        {entries.uploads.length > 0 ? (
+                            <section aria-label="Uploads" style={{ marginBottom: 10 }}>
+                                <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 6, padding: '4px 8px' }}>
+                                    <span style={{ fontSize: 10.5, fontWeight: 700, letterSpacing: '.05em', textTransform: 'uppercase', color: T.muted }}>uploads/</span>
+                                    <span style={{ fontSize: 10, color: T.dim, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>/workspace/uploads/</span>
+                                </div>
+                                {entries.uploads.map(item => {
+                                    const label = item.rel === 'uploads' ? 'uploads/' : item.rel.slice('uploads/'.length);
+                                    const fullPath = fullWorkspacePath(item.file.path);
+                                    const depth = Math.min(4, Math.max(0, item.rel.split('/').length - 2));
+                                    return (
+                                        <SandboxFileRow
+                                            key={item.file.path}
+                                            file={item.file}
+                                            label={label}
+                                            fullPath={fullPath}
+                                            downloadUrl={item.file.isDir ? undefined : sandboxDownloadUrl(base, threadId, item.rel)}
+                                            active={selected ? relWorkspacePath(selected.path) === item.rel : false}
+                                            indent={depth * 10}
+                                            onSelect={setSelected}
+                                        />
+                                    );
+                                })}
+                            </section>
+                        ) : null}
+                        {entries.generated.length > 0 ? (
+                            <section aria-label="Generated files">
+                                <div style={{ padding: '4px 8px', fontSize: 10.5, fontWeight: 700, letterSpacing: '.05em', textTransform: 'uppercase', color: T.muted }}>Generated files</div>
+                                {entries.generated.map(item => {
+                                    const fullPath = fullWorkspacePath(item.file.path);
+                                    const depth = Math.min(4, Math.max(0, item.rel.split('/').length - 1));
+                                    return (
+                                        <SandboxFileRow
+                                            key={item.file.path}
+                                            file={item.file}
+                                            label={item.rel}
+                                            fullPath={fullPath}
+                                            downloadUrl={item.file.isDir ? undefined : sandboxDownloadUrl(base, threadId, item.rel)}
+                                            active={selected ? relWorkspacePath(selected.path) === item.rel : false}
+                                            indent={depth * 10}
+                                            onSelect={setSelected}
+                                        />
+                                    );
+                                })}
+                            </section>
+                        ) : null}
+                    </>
+                )}
+            </div>
+        </div>
+    );
+};
+
 export const AiWorkspace = ({ apiBase }: PageProps) => {
     const base = safeBase(apiBase);
     const narrow = useNarrow();
+    const [filesOpen, setFilesOpen] = useState<boolean>(() => {
+        if (typeof window === 'undefined') return false;
+        try {
+            const value = new URLSearchParams(window.location.search).get('files');
+            return value === '1' || value === 'true';
+        } catch {
+            return false;
+        }
+    });
+    const [filesWidth, setFilesWidth] = useState(340);
+    const [sandboxPanelRefresh, setSandboxPanelRefresh] = useState(0);
     const [chosenId, setChosenId] = useState<AgentId>(() => store.get(AGENT_KEY) ?? FALLBACK_ID);
     const { roster, lookup, refresh: refreshAgents } = useAgents(base);
     const agent = activeAgent(roster, chosenId);
@@ -4240,7 +5441,7 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
             className="sai-app"
             style={{
                 color: T.text, position: 'relative', display: 'grid',
-                gridTemplateColumns: narrow ? 'minmax(0,1fr)' : '264px minmax(0,1fr)', gap: 0,
+                gridTemplateColumns: narrow ? 'minmax(0,1fr)' : filesOpen ? `264px minmax(0,1fr) ${filesWidth}px` : '264px minmax(0,1fr)', gap: 0,
                 gridTemplateRows: 'minmax(0,1fr)', minWidth: 0, minHeight: 0,
                 // Fill the full host workspace height without triggering an outer page scrollbar.
                 height: '100%',
@@ -4313,6 +5514,34 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                         ) : null}
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                        <SandboxPill
+                            base={base}
+                            thread={thread}
+                            available={status?.sandboxAvailable === true}
+                            refreshKey={`${conversation.sandboxRefresh}:${conversation.phase}:${sandboxPanelRefresh}`}
+                            onThreadUpdated={updated => {
+                                applyThread(updated);
+                                setThreads(prev => prev.map(entry => (entry.id === updated.id ? updated : entry)));
+                            }}
+                            onChanged={() => setSandboxPanelRefresh(value => value + 1)}
+                        />
+                        <button
+                            type="button"
+                            className="sai-icon-btn"
+                            onClick={() => setFilesOpen(value => !value)}
+                            aria-label={filesOpen ? 'Collapse Workspace Files' : 'Open Workspace Files'}
+                            aria-expanded={filesOpen}
+                            aria-pressed={filesOpen}
+                            title="Workspace Files"
+                            style={{
+                                height: narrow ? 44 : 32, minWidth: narrow ? 44 : 32, padding: narrow ? 0 : '0 8px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5,
+                                background: filesOpen ? 'rgba(255,255,255,.07)' : 'transparent', border: 0, borderRadius: 8,
+                                color: filesOpen ? T.text : T.muted, cursor: 'pointer', fontSize: 12, fontWeight: 600, flexShrink: 0,
+                            }}
+                        >
+                            <Icon path={ICON.folder} size={15} />
+                            {!narrow ? <span>Files</span> : null}
+                        </button>
                         {config && !narrow ? (
                             <button
                                 type="button"
@@ -4360,7 +5589,7 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                                 </div>
                             </div>
                         ) : (
-                            <Transcript agent={agent} lookup={lookup} messages={conversation.messages} stream={conversation.stream} activity={conversation.activity} phase={conversation.phase} delegations={conversation.delegations} onOpenThread={openById} />
+                            <Transcript agent={agent} lookup={lookup} messages={conversation.messages} stream={conversation.stream} activity={conversation.activity} phase={conversation.phase} delegations={conversation.delegations} sandboxCards={conversation.sandboxCards} base={base} threadId={thread?.id ?? null} onOpenThread={openById} />
                         )}
                     </div>
                 </div>
@@ -4409,6 +5638,56 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
                     </div>
                 </div>
             </main>
+
+            {filesOpen && !narrow ? (
+                <aside aria-label="Workspace Files" style={{ position: 'relative', display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0, overflow: 'hidden', borderLeft: `1px solid ${T.border}`, background: T.panel }}>
+                    <div
+                        role="separator"
+                        aria-orientation="vertical"
+                        aria-label="Resize Workspace Files"
+                        onMouseDown={event => {
+                            event.preventDefault();
+                            const startX = event.clientX;
+                            const startWidth = filesWidth;
+                            const onMove = (moveEvent: MouseEvent) => {
+                                setFilesWidth(Math.max(280, Math.min(480, startWidth + (startX - moveEvent.clientX))));
+                            };
+                            const onUp = () => {
+                                document.removeEventListener('mousemove', onMove);
+                                document.removeEventListener('mouseup', onUp);
+                                document.body.style.cursor = '';
+                            };
+                            document.body.style.cursor = 'col-resize';
+                            document.addEventListener('mousemove', onMove);
+                            document.addEventListener('mouseup', onUp);
+                        }}
+                        style={{ position: 'absolute', top: 0, bottom: 0, left: -3, width: 6, cursor: 'col-resize', zIndex: 3 }}
+                    />
+                    <WorkspaceFilesPanel
+                        base={base}
+                        threadId={thread?.id ?? null}
+                        refreshKey={`${conversation.sandboxRefresh}:${conversation.phase}:${sandboxPanelRefresh}`}
+                        onChanged={() => setSandboxPanelRefresh(value => value + 1)}
+                        onClose={() => setFilesOpen(false)}
+                    />
+                </aside>
+            ) : null}
+
+            {filesOpen && narrow ? (
+                <aside aria-label="Workspace Files" style={{
+                    position: 'absolute', top: 0, bottom: 0, right: 0, zIndex: 45, width: 'min(340px, 92vw)',
+                    display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0, overflow: 'hidden',
+                    background: T.panel, borderLeft: `1px solid ${T.border}`, boxShadow: '-12px 0 40px rgba(0,0,0,.45)',
+                }}>
+                    <WorkspaceFilesPanel
+                        base={base}
+                        threadId={thread?.id ?? null}
+                        refreshKey={`${conversation.sandboxRefresh}:${conversation.phase}:${sandboxPanelRefresh}`}
+                        onChanged={() => setSandboxPanelRefresh(value => value + 1)}
+                        onClose={() => setFilesOpen(false)}
+                    />
+                </aside>
+            ) : null}
 
             {contextMenu}
 

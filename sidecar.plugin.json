@@ -2,7 +2,7 @@
   "id": "plugin.ai",
   "name": "Sidecar AI",
   "description": "Sidecar AI: a clean generic assistant plus unlimited custom animated characters (portable import/export), a global floating overlay, a full workspace and live sidecar-ai backend runs with OpenRouter fallback.",
-  "version": "2.2.1",
+  "version": "2.3.0",
   "sidecarCompat": "^1.2.0",
   "defaultState": "disabled",
   "permissions": [
@@ -186,6 +186,42 @@
       "method": "DELETE",
       "path": "agents/:id/assets/:slot",
       "requiresPermission": "manage_settings"
+    },
+    {
+      "id": "get-sandbox",
+      "method": "GET",
+      "path": "threads/:id/sandbox",
+      "requiresPermission": "read"
+    },
+    {
+      "id": "put-sandbox",
+      "method": "PUT",
+      "path": "threads/:id/sandbox",
+      "requiresPermission": "write_personal"
+    },
+    {
+      "id": "delete-sandbox",
+      "method": "DELETE",
+      "path": "threads/:id/sandbox",
+      "requiresPermission": "write_personal"
+    },
+    {
+      "id": "list-sandbox-files",
+      "method": "GET",
+      "path": "threads/:id/sandbox/files",
+      "requiresPermission": "read"
+    },
+    {
+      "id": "upload-sandbox-file",
+      "method": "POST",
+      "path": "threads/:id/sandbox/uploads",
+      "requiresPermission": "write_personal"
+    },
+    {
+      "id": "download-sandbox-file",
+      "method": "GET",
+      "path": "threads/:id/sandbox/download",
+      "requiresPermission": "read"
     }
   ],
   "extensions": {

@@ -156,6 +156,13 @@ const QUIET_MS = 1200;
 const MAX_POLL_EVENTS = 400;
 const CREATE_RUN_TIMEOUT_MS = 12_000;
 const CANCEL_TIMEOUT_MS = 5000;
+const SANDBOX_TIMEOUT_MS = 10_000;
+const SANDBOX_UPLOAD_TIMEOUT_MS = 12_000;
+const MAX_SANDBOX_UPLOAD_BYTES = 50 * 1024 * 1024;
+const MAX_SANDBOX_BASE64_CHARS = Math.ceil(MAX_SANDBOX_UPLOAD_BYTES / 3) * 4;
+const SANDBOX_STATUSES = ['off', 'creating', 'running', 'stopped', 'deleting', 'error'] as const;
+type SandboxStatus = (typeof SANDBOX_STATUSES)[number];
+const SANDBOX_TOOL_NAMES = ['sandbox_exec', 'sandbox_list_files', 'sandbox_read_file', 'sandbox_write_file'] as const;
 
 const ROLES = ['system', 'user', 'assistant'] as const;
 type StoredRole = (typeof ROLES)[number];
@@ -386,7 +393,11 @@ const iso = (column: string) => `to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-
 const THREAD_COLUMNS = `t.id, t.title, t.model, t.status, t.agent_id,
     CASE WHEN t.active_run_id LIKE 'pending:%' THEN NULL ELSE t.active_run_id END AS active_run_id, t.last_event_seq,
     t.parent_thread_id, t.delegation_id, t.delegated_by_agent_id, t.delegation_status, t.delegation_progress, t.delegation_summary,
-    t.group_id, ${iso('t.created_at')} AS created_at, ${iso('t.updated_at')} AS updated_at`;
+    t.group_id, t.sandbox_enabled, ${iso('t.created_at')} AS created_at, ${iso('t.updated_at')} AS updated_at`;
+
+/** Postgres boolean drivers may return true, 't' or 1 depending on the host adapter. */
+const sandboxEnabledOn = (row: Record<string, unknown> | null | undefined): boolean =>
+    row?.sandbox_enabled === true || row?.sandbox_enabled === 't' || row?.sandbox_enabled === 'true' || row?.sandbox_enabled === 1;
 
 const GROUP_COLUMNS = `g.id, g.name, g.sort_order, ${iso('g.created_at')} AS created_at, ${iso('g.updated_at')} AS updated_at`;
 
@@ -412,6 +423,27 @@ const updateThreadSchema = z.object({
     title: z.string().trim().min(1).max(MAX_THREAD_TITLE).optional(),
     groupId: z.string().trim().min(1).max(64).nullable().optional(),
 }).strict().refine(value => value.title !== undefined || value.groupId !== undefined, { message: 'Nothing to update.' });
+
+const sandboxToggleSchema = z.object({
+    enabled: z.boolean().optional(),
+    sandbox_enabled: z.boolean().optional(),
+    sandboxEnabled: z.boolean().optional(),
+}).strict().refine(
+    value => value.enabled !== undefined || value.sandbox_enabled !== undefined || value.sandboxEnabled !== undefined,
+    { message: 'Nothing to update.' },
+);
+
+const sandboxUploadSchema = z.object({
+    name: z.string().min(1).max(255).optional(),
+    filename: z.string().min(1).max(255).optional(),
+    fileName: z.string().min(1).max(255).optional(),
+    data: z.string().max(MAX_SANDBOX_BASE64_CHARS + 4).optional(),
+    dataBase64: z.string().max(MAX_SANDBOX_BASE64_CHARS + 4).optional(),
+    contentBase64: z.string().max(MAX_SANDBOX_BASE64_CHARS + 4).optional(),
+    content: z.string().max(MAX_SANDBOX_BASE64_CHARS + 4).optional(),
+    base64: z.string().max(MAX_SANDBOX_BASE64_CHARS + 4).optional(),
+    mimeType: z.string().max(120).optional(),
+}).strict();
 
 const contextFlagsSchema = z.object({
     tickets: z.boolean().optional(),
@@ -632,16 +664,15 @@ const toHex = (buffer: ArrayBuffer): string =>
     Array.from(new Uint8Array(buffer), byte => byte.toString(16).padStart(2, '0')).join('');
 
 const sha256Hex = async (value: string): Promise<string> => toHex(await crypto.subtle.digest('SHA-256', encoder.encode(value)));
+const sha256HexBytes = async (value: Uint8Array): Promise<string> => toHex(await crypto.subtle.digest('SHA-256', value));
 
 const hmacSha256Hex = async (secret: string, message: string): Promise<string> => {
     const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
     return toHex(await crypto.subtle.sign('HMAC', key, encoder.encode(message)));
 };
 
-/** `v1=hex(HMAC-SHA256(secret, "ts\nMETHOD\npathAndQuery\nsha256hex(body)"))`. */
-const signHeaders = async (cfg: SidecarAiConfig, method: string, pathAndQuery: string, body: string): Promise<Record<string, string>> => {
+const signHeadersForHash = async (cfg: SidecarAiConfig, method: string, pathAndQuery: string, bodyHash: string): Promise<Record<string, string>> => {
     const timestamp = Math.floor(Date.now() / 1000);
-    const bodyHash = await sha256Hex(body);
     const signature = await hmacSha256Hex(cfg.secret, `${timestamp}\n${method.toUpperCase()}\n${pathAndQuery}\n${bodyHash}`);
     return {
         'X-Sidecar-Key-Id': cfg.keyId,
@@ -649,6 +680,13 @@ const signHeaders = async (cfg: SidecarAiConfig, method: string, pathAndQuery: s
         'X-Sidecar-Signature': `v1=${signature}`,
     };
 };
+
+/** `v1=hex(HMAC-SHA256(secret, "ts\nMETHOD\npathAndQuery\nsha256hex(body)"))`. */
+const signHeaders = async (cfg: SidecarAiConfig, method: string, pathAndQuery: string, body: string): Promise<Record<string, string>> =>
+    signHeadersForHash(cfg, method, pathAndQuery, await sha256Hex(body));
+
+const signHeadersRaw = async (cfg: SidecarAiConfig, method: string, pathAndQuery: string, body: Uint8Array): Promise<Record<string, string>> =>
+    signHeadersForHash(cfg, method, pathAndQuery, await sha256HexBytes(body));
 
 /** An AbortController that aborts after `ms` (or when `parent` aborts). `clear()` stops the timer. */
 const timeoutController = (ms: number, parent?: AbortSignal) => {
@@ -671,7 +709,7 @@ const timeoutController = (ms: number, parent?: AbortSignal) => {
 
 const sidecarRequest = async (
     cfg: SidecarAiConfig,
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
     pathAndQuery: string,
     body: unknown,
     extraHeaders: Record<string, string>,
@@ -687,6 +725,23 @@ const sidecarRequest = async (
     return fetch(`${cfg.baseUrl}${pathAndQuery}`, { method, headers, redirect: 'error', signal, ...(raw ? { body: raw } : {}) });
 };
 
+/** Raw binary signed request (sandbox file uploads): the HMAC body hash covers the exact bytes sent. */
+const sidecarBinaryRequest = async (
+    cfg: SidecarAiConfig,
+    method: 'PUT' | 'POST',
+    pathAndQuery: string,
+    bytes: Uint8Array,
+    extraHeaders: Record<string, string>,
+    signal: AbortSignal,
+): Promise<Response> => {
+    const headers = {
+        ...(await signHeadersRaw(cfg, method, pathAndQuery, bytes)),
+        'content-type': 'application/octet-stream',
+        ...extraHeaders,
+    };
+    return fetch(`${cfg.baseUrl}${pathAndQuery}`, { method, headers, redirect: 'error', signal, body: bytes });
+};
+
 const upstreamError = (status: number): string =>
     status === 401 || status === 403 ? 'backend_auth_failed' : status === 429 ? 'rate_limited' : 'ai_upstream_error';
 
@@ -697,7 +752,7 @@ const stringList = (value: unknown): string[] =>
             .filter(item => item.length > 0 && item.length <= 128).slice(0, MODEL_LIST_CAP)
         : [];
 
-type BackendHealth = { ready: boolean; defaultModel: string | null; allowedModels: string[] };
+type BackendHealth = { ready: boolean; defaultModel: string | null; allowedModels: string[]; sandbox: boolean };
 
 /** `GET /v1/status` of the sidecar-ai backend with a short timeout; never throws, never echoes backend text. */
 const backendHealth = async (cfg: SidecarAiConfig, signal?: AbortSignal): Promise<BackendHealth> => {
@@ -707,16 +762,26 @@ const backendHealth = async (cfg: SidecarAiConfig, signal?: AbortSignal): Promis
         const body: unknown = await response.json().catch(() => null);
         const data = isRecord(body) ? body : {};
         const defaultModelRaw = data.defaultModel ?? data.default_model ?? data.model;
+        const capabilities = isRecord(data.capabilities) ? data.capabilities : {};
+        const sandboxCapability = Number(capabilities.sandbox);
         return {
             ready: response.ok && (typeof data.ready === 'boolean' ? data.ready : true),
             defaultModel: typeof defaultModelRaw === 'string' && defaultModelRaw.length <= 128 ? defaultModelRaw : null,
             allowedModels: stringList(data.allowedModels ?? data.allowed_models ?? data.models),
+            sandbox: response.ok && Number.isFinite(sandboxCapability) && sandboxCapability >= 1,
         };
     } catch {
-        return { ready: false, defaultModel: null, allowedModels: [] };
+        return { ready: false, defaultModel: null, allowedModels: [], sandbox: false };
     } finally {
         timer.clear();
     }
+};
+
+/** `tools` of `POST /v1/runs`: 'sandbox' is sent ONLY when the thread opted in AND the backend advertises it. */
+const sandboxToolsFor = async (threadRow: Record<string, unknown> | null | undefined, sidecar: SidecarAiConfig, signal?: AbortSignal): Promise<{ scopes: ['sandbox'] } | null> => {
+    if (!sandboxEnabledOn(threadRow)) return null;
+    const health = await backendHealth(sidecar, signal);
+    return health.sandbox ? { scopes: ['sandbox'] } : null;
 };
 
 /* -------------------------------------------------------------------------- */
@@ -1114,6 +1179,8 @@ const completeChat = async (
 /* Durable run events (SSE) from the sidecar-ai backend                        */
 /* -------------------------------------------------------------------------- */
 
+type SandboxGeneratedFile = string | { path: string; size?: number };
+
 type RunEvent = {
     seq: number;
     type: string;
@@ -1121,7 +1188,10 @@ type RunEvent = {
         text?: string; finishReason?: string; code?: string; model?: string; message?: string;
         /** `delegation.*` only (allowlisted below); `childThreadId` is attached by this file after the child thread exists. */
         delegationId?: string; agentId?: string; delegatedBy?: string; depth?: number; title?: string; progress?: number;
-        summary?: string; status?: DelegationStatus; childThreadId?: string;
+        summary?: string; status?: string; childThreadId?: string;
+        /** Tool events (allowlisted; sandbox payload fields only for sandbox_* tools). */
+        callId?: string; tool?: string; command?: string; exitCode?: number; durationMs?: number;
+        stdout?: string; stderr?: string; generatedFiles?: SandboxGeneratedFile[]; path?: string;
     };
 };
 const DELEGATION_STATUSES = ['queued', 'running', 'completed', 'failed', 'cancelled'] as const;
@@ -1145,9 +1215,32 @@ const GENERIC_FAILURE_MESSAGE = 'The run failed. Try sending your message again.
 const boundedString = (value: unknown, max: number): string | undefined =>
     typeof value === 'string' && value.length > 0 ? value.slice(0, max) : undefined;
 
+const firstString = (...values: unknown[]): string | undefined =>
+    values.find((value): value is string => typeof value === 'string' && value.length > 0);
+
+const isSandboxToolName = (value: string | undefined): boolean =>
+    typeof value === 'string' && (SANDBOX_TOOL_NAMES as readonly string[]).includes(value);
+
+const generatedFilesOf = (value: unknown): SandboxGeneratedFile[] | undefined => {
+    if (!Array.isArray(value)) return undefined;
+    const out: SandboxGeneratedFile[] = [];
+    for (const item of value.slice(0, 100)) {
+        if (typeof item === 'string' && item.length > 0) {
+            out.push(item.slice(0, 1024));
+        } else if (isRecord(item) && typeof item.path === 'string' && item.path.length > 0) {
+            const entry: { path: string; size?: number } = { path: item.path.slice(0, 1024) };
+            const size = Number(item.size);
+            if (Number.isFinite(size) && size >= 0) entry.size = Math.round(size);
+            out.push(entry);
+        }
+    }
+    return out.length > 0 ? out : undefined;
+};
+
 /**
  * Browser-facing projection: ONLY `type`, `seq` and the allowlisted `text`, `finishReason`, `code`, `model`. A failed run
- * carries a safe `code` plus a fixed message; nothing else of the backend payload (tool args, titles, errors) survives.
+ * carries a safe `code` plus a fixed message; tool events carry the call id, sandbox tool name, title and (ONLY for
+ * sandbox tools) the structured command/output fields the UI renders. Nothing else of the backend payload survives.
  */
 const projectEvent = (seq: number, type: string, payload: unknown): RunEvent => {
     const source = isRecord(payload) ? payload : {};
@@ -1182,6 +1275,41 @@ const projectEvent = (seq: number, type: string, payload: unknown): RunEvent => 
         if (summary) data.summary = summary;
         const status = (DELEGATION_STATUSES as readonly unknown[]).includes(source.status) ? (source.status as DelegationStatus) : undefined;
         if (status) data.status = status;
+    }
+    if (type === 'tool.started' || type === 'tool.completed') {
+        const callId = boundedString(firstString(source.callId, source.call_id, source.toolCallId), 128);
+        if (callId) data.callId = callId;
+        const tool = boundedString(firstString(source.tool, source.toolName, source.tool_name, source.name), 64);
+        if (tool && /^[A-Za-z0-9_.:-]+$/.test(tool)) data.tool = tool;
+        const title = boundedString(source.title, 200);
+        if (title) data.title = title;
+        const summary = boundedString(source.summary, 500);
+        if (summary) data.summary = summary;
+        const nested = isRecord(source.input) ? source.input : isRecord(source.arguments) ? source.arguments : isRecord(source.args) ? source.args : {};
+        const detail = isRecord(source.result) ? source.result : isRecord(source.output) ? source.output : {};
+        const command = boundedString(firstString(source.command, nested.command, detail.command, source.cmd), 4000);
+        const stdoutRaw = source.stdout ?? detail.stdout;
+        const stderrRaw = source.stderr ?? detail.stderr;
+        const exitRaw = source.exitCode ?? source.exit_code ?? detail.exitCode ?? detail.exit_code;
+        const durationRaw = source.durationMs ?? source.duration_ms ?? detail.durationMs ?? detail.duration_ms;
+        const generatedRaw = source.generatedFiles ?? source.generated_files ?? detail.generatedFiles ?? detail.generated_files;
+        const hasSandboxFields = isSandboxToolName(data.tool) || command !== undefined
+            || typeof stdoutRaw === 'string' || typeof stderrRaw === 'string'
+            || exitRaw !== undefined || durationRaw !== undefined || generatedRaw !== undefined;
+        if (hasSandboxFields) {
+            if (command) data.command = command;
+            const statusRaw = source.status ?? detail.status;
+            const status = boundedString(statusRaw, 40);
+            if (status && /^[A-Za-z0-9_.-]+$/.test(status)) data.status = status;
+            if (typeof exitRaw === 'number' && Number.isInteger(exitRaw) && exitRaw >= -255 && exitRaw <= 255) data.exitCode = exitRaw;
+            if (typeof durationRaw === 'number' && Number.isFinite(durationRaw) && durationRaw >= 0) data.durationMs = Math.round(durationRaw);
+            if (typeof stdoutRaw === 'string') data.stdout = stdoutRaw.slice(0, 64_000);
+            if (typeof stderrRaw === 'string') data.stderr = stderrRaw.slice(0, 64_000);
+            const files = generatedFilesOf(generatedRaw);
+            if (files) data.generatedFiles = files;
+            const filePath = boundedString(source.path ?? detail.path, 1024);
+            if (filePath) data.path = filePath;
+        }
     }
     return { seq, type: type.slice(0, 40), data };
 };
@@ -1395,6 +1523,7 @@ const getStatus = async (raw: unknown) => {
         return ok({
             mode: cfg.mode,
             backend,
+            sandboxAvailable: cfg.mode === 'sidecar_ai' && backend?.sandbox === true,
             openrouter: { configured: cfg.openrouterKey !== null, model: cfg.model ?? DEFAULT_MODEL },
             agents: roster,
             defaultAgent: roster[0]?.id ?? DEFAULT_AGENT,
@@ -2187,11 +2316,13 @@ const postMessage = async (raw: unknown) => {
             const roster = isRoot ? await loadCharacters(database) : [];
             const others = roster.filter(item => item.id !== agentId);
             const instructions = `${roster.length >= 2 && others.length >= 1 ? `${agent.systemPrompt}\n${handoffInstructions(others)}` : agent.systemPrompt}${contextInstructionNote(contextItems, countsNote)}${groupContext ? `\n\n${groupContext}` : ''}`;
+            const sandboxTools = await sandboxToolsFor(thread, backend.sidecar, ctx.signal);
             const payload = {
                 agent: { id: agentId, displayName: agent.name, instructions },
                 messages: capHistory(history),
                 context: contextItems.map(item => ({ kind: item.kind, label: item.label.slice(0, 300), detail: item.detail ? item.detail.slice(0, 500) : null })),
                 ...(effectiveModel ? { model: effectiveModel } : {}),
+                ...(sandboxTools ? { tools: sandboxTools } : {}),
                 ref: { threadId, ownerId: userId, userMessageId },
             };
             const timer = timeoutController(CREATE_RUN_TIMEOUT_MS, ctx.signal);
@@ -2579,7 +2710,7 @@ const maybeStartParentSynthesis = async (input: {
         `UPDATE ai_threads
             SET active_run_id = $3, active_run_idempotency_key = $4, last_event_seq = 0, updated_at = NOW()
           WHERE id = $1 AND user_id = $2 AND active_run_id IS NULL
-          RETURNING id, agent_id, model`,
+          RETURNING id, agent_id, model, sandbox_enabled`,
         [parentId, input.userId, pendingToken, synthIdemKey],
     );
     const parentRow = reserved[0];
@@ -2632,6 +2763,7 @@ const maybeStartParentSynthesis = async (input: {
         history.push({ role: 'user', content: synthPrompt.slice(0, MAX_PROMPT) });
 
         const effectiveModel = parentAgent.model ?? input.defaultModel;
+        const sandboxTools = await sandboxToolsFor(parentRow, input.sidecar, input.signal);
         const payload = {
             agent: {
                 id: parentAgent.id,
@@ -2641,6 +2773,7 @@ const maybeStartParentSynthesis = async (input: {
             messages: capHistory(history),
             context: [],
             ...(effectiveModel ? { model: effectiveModel } : {}),
+            ...(sandboxTools ? { tools: sandboxTools } : {}),
             ref: { threadId: parentId, ownerId: input.userId },
         };
         const timer = timeoutController(CREATE_RUN_TIMEOUT_MS, input.signal);
@@ -2672,6 +2805,44 @@ const maybeStartParentSynthesis = async (input: {
         await release();
         if (isTxBlocked(error)) throw error;
     }
+};
+
+type SandboxEventView = {
+    type: string; event: string; seq: number; callId?: string; tool: string; title?: string; command?: string;
+    status?: string; exitCode?: number; durationMs?: number; stdout?: string; stderr?: string;
+    generatedFiles?: SandboxGeneratedFile[]; path?: string; summary?: string;
+};
+
+/** Projects the sandbox tool events of one poll reply into the structured `sandboxEvents` the UI renders. */
+const sandboxEventViews = (events: readonly RunEvent[]): SandboxEventView[] => {
+    const toolsByCall = new Map<string, string>();
+    const out: SandboxEventView[] = [];
+    for (const event of events) {
+        if (event.type !== 'tool.started' && event.type !== 'tool.completed') continue;
+        const callId = event.data.callId;
+        let tool = event.data.tool;
+        if (callId && tool) toolsByCall.set(callId, tool);
+        if (!tool && event.type === 'tool.completed' && callId) tool = toolsByCall.get(callId);
+        // A completion that omitted the tool name still carries the sandbox_exec result fields.
+        if (!tool && event.type === 'tool.completed' && (event.data.command !== undefined || event.data.exitCode !== undefined || event.data.stdout !== undefined || event.data.stderr !== undefined || event.data.generatedFiles !== undefined)) {
+            tool = 'sandbox_exec';
+        }
+        if (!tool || !isSandboxToolName(tool)) continue;
+        const view: SandboxEventView = { type: event.type, event: event.type, seq: event.seq, tool };
+        if (callId) view.callId = callId;
+        if (event.data.title !== undefined) view.title = event.data.title;
+        if (event.data.command !== undefined) view.command = event.data.command;
+        if (event.data.status !== undefined) view.status = event.data.status;
+        if (event.data.exitCode !== undefined) view.exitCode = event.data.exitCode;
+        if (event.data.durationMs !== undefined) view.durationMs = event.data.durationMs;
+        if (event.data.stdout !== undefined) view.stdout = event.data.stdout;
+        if (event.data.stderr !== undefined) view.stderr = event.data.stderr;
+        if (event.data.generatedFiles !== undefined) view.generatedFiles = event.data.generatedFiles;
+        if (event.data.path !== undefined) view.path = event.data.path;
+        if (event.data.summary !== undefined) view.summary = event.data.summary;
+        out.push(view);
+    }
+    return out;
 };
 
 /**
@@ -2706,7 +2877,7 @@ const pollRun = async (raw: unknown) => {
         const storedSeq = Math.max(0, Number(thread.last_event_seq ?? 0) || 0);
         if (thread.active_run_id !== normalizedRun) {
             // Finished (or never bound): nothing left to poll.
-            return ok({ events: [], lastSeq: storedSeq, done: true, status: 'idle' });
+            return ok({ events: [], lastSeq: storedSeq, done: true, status: 'idle', sandboxEvents: [] });
         }
 
         const backend = await loadBackend(secrets);
@@ -2721,7 +2892,7 @@ const pollRun = async (raw: unknown) => {
             if (fetched.status === 404) {
                 await finishRun(database, threadId, userId, normalizedRun, storedSeq, null, agentId);
                 await settleChildDelegation(database, thread, userId, 'failed', null);
-                return ok({ events: [], lastSeq: storedSeq, done: true, status: 'failed', error: 'run_not_found' });
+                return ok({ events: [], lastSeq: storedSeq, done: true, status: 'failed', error: 'run_not_found', sandboxEvents: [] });
             }
             return fail(503, fetched.status === 0 ? 'ai_upstream_error' : upstreamError(fetched.status));
         }
@@ -2743,7 +2914,7 @@ const pollRun = async (raw: unknown) => {
                     [threadId, userId, normalizedRun, seq],
                 );
             }
-            return ok({ events: visible, lastSeq: seq, done: false, status: 'running', ...(await childrenExtra(false)) });
+            return ok({ events: visible, lastSeq: seq, done: false, status: 'running', sandboxEvents: sandboxEventViews(visible), ...(await childrenExtra(false)) });
         };
 
         if (!terminal) return keepRunning(events, lastSeq);
@@ -2764,7 +2935,7 @@ const pollRun = async (raw: unknown) => {
             if (reply.length === 0) {
                 await finishRun(database, threadId, userId, normalizedRun, lastSeq, null, agentId);
                 await settleChildDelegation(database, thread, userId, 'failed', null);
-                return ok({ events, lastSeq, done: true, status: 'failed', error: 'ai_empty_response', ...(await childrenExtra(true)) });
+                return ok({ events, lastSeq, done: true, status: 'failed', error: 'ai_empty_response', sandboxEvents: sandboxEventViews(events), ...(await childrenExtra(true)) });
             }
             // Root threads: ```delegate``` hand-offs become real child threads with their own runs; the blocks leave the visible reply.
             let persisted = reply;
@@ -2799,7 +2970,7 @@ const pollRun = async (raw: unknown) => {
                 }
             }
             const latest = await findThread(database, threadId, userId);
-            return ok({ events, lastSeq, done: true, status: 'completed', assistantMessage: finished.assistantMessage, thread: latest, ...(await childrenExtra(true)) });
+            return ok({ events, lastSeq, done: true, status: 'completed', assistantMessage: finished.assistantMessage, thread: latest, sandboxEvents: sandboxEventViews(events), ...(await childrenExtra(true)) });
         }
 
         await finishRun(database, threadId, userId, normalizedRun, lastSeq, null, agentId);
@@ -2813,7 +2984,7 @@ const pollRun = async (raw: unknown) => {
                 if (isTxBlocked(error)) throw error;
             });
         }
-        return ok({ events, lastSeq, done: true, status, ...(status === 'failed' ? { error: terminal.data.code ?? 'ai_run_failed' } : {}), ...(await childrenExtra(true)) });
+        return ok({ events, lastSeq, done: true, status, ...(status === 'failed' ? { error: terminal.data.code ?? 'ai_run_failed' } : {}), sandboxEvents: sandboxEventViews(events), ...(await childrenExtra(true)) });
     } catch (error) {
         if (isTxBlocked(error)) throw error;
         return fail(503, 'unavailable');
@@ -3681,6 +3852,358 @@ const deleteAgentAsset = async (raw: unknown) => {
 };
 
 /* -------------------------------------------------------------------------- */
+/* Sandbox workspace (v2.5, signed sidecar-ai endpoints)                      */
+/* -------------------------------------------------------------------------- */
+
+const safeUploadFilename = (value: unknown): string | null => {
+    if (typeof value !== 'string') return null;
+    if (value.length === 0 || value.length > 200) return null;
+    if (value.includes('/') || value.includes('\\') || value.includes('\0') || value.includes('..')) return null;
+    if (/[\x00-\x1f\x7f]/.test(value)) return null;
+    if (value === '.') return null;
+    return value;
+};
+
+/** Relative sandbox file path: no leading slash, backslash, control char, empty, `.` or `..` segment. */
+const safeRelativeSandboxPath = (value: unknown): string | null => {
+    if (typeof value !== 'string') return null;
+    if (value.length === 0 || value.length > 1024) return null;
+    if (value.startsWith('/') || value.includes('\\')) return null;
+    if (/[\x00-\x1f\x7f]/.test(value)) return null;
+    const segments = value.split('/');
+    if (segments.some(segment => segment.length === 0 || segment === '.' || segment === '..')) return null;
+    return value;
+};
+
+/** `/v1/sandboxes/:threadId<...>?ownerId=<userId>` — exactly the path+query that is HMAC-signed. */
+const sandboxApiPath = (threadId: string, suffix: string, userId: string): string =>
+    `/v1/sandboxes/${encodeURIComponent(threadId)}${suffix}?ownerId=${encodeURIComponent(userId)}`;
+
+const sandboxNumber = (value: unknown): number | null => {
+    const parsed = typeof value === 'number' ? value : typeof value === 'string' && value.trim().length > 0 ? Number(value) : Number.NaN;
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.round(parsed) : null;
+};
+
+const sandboxTimestamp = (value: unknown): string | null => {
+    if (typeof value !== 'string' || value.length === 0 || value.length > 64) return null;
+    return value;
+};
+
+/** Safe browser-facing sandbox state projection. */
+const sandboxView = (body: unknown) => {
+    const raw = isRecord(body) ? body : {};
+    const source = isRecord(raw.sandbox) ? raw.sandbox : raw;
+    const rawStatus = typeof source.status === 'string' ? source.status.toLowerCase() : 'off';
+    const status: SandboxStatus = (SANDBOX_STATUSES as readonly string[]).includes(rawStatus) ? (rawStatus as SandboxStatus) : 'off';
+    return {
+        status,
+        diskBytes: sandboxNumber(source.diskBytes ?? source.disk_bytes) ?? 0,
+        diskLimitBytes: sandboxNumber(source.diskLimitBytes ?? source.disk_limit_bytes),
+        expiresAt: sandboxTimestamp(source.expiresAt ?? source.expires_at),
+        lastUsedAt: sandboxTimestamp(source.lastUsedAt ?? source.last_used_at),
+    };
+};
+
+/** Safe browser-facing file listing projection. */
+const sandboxFilesView = (body: unknown) => {
+    const raw = isRecord(body) ? body : {};
+    const source = isRecord(raw.data) && Array.isArray(raw.data.files) ? raw.data : isRecord(raw.result) ? raw.result : raw;
+    const files = Array.isArray(source.files)
+        ? source.files.slice(0, 2000).map(item => {
+            if (!isRecord(item) || typeof item.path !== 'string' || item.path.length === 0) return null;
+            const mtimeRaw = item.mtime ?? item.modifiedAt ?? item.modified_at;
+            return {
+                path: item.path.slice(0, 1024),
+                size: sandboxNumber(item.size ?? item.bytes) ?? 0,
+                isDir: item.isDir === true || item.is_dir === true,
+                mtime: typeof mtimeRaw === 'string' ? mtimeRaw.slice(0, 64) : typeof mtimeRaw === 'number' && Number.isFinite(mtimeRaw) ? new Date(mtimeRaw).toISOString() : '',
+            };
+        }).filter((item): item is { path: string; size: number; isDir: boolean; mtime: string } => item !== null)
+        : [];
+    return {
+        files,
+        diskBytes: sandboxNumber(source.diskBytes ?? source.disk_bytes) ?? 0,
+        diskLimitBytes: sandboxNumber(source.diskLimitBytes ?? source.disk_limit_bytes),
+    };
+};
+
+/** GET threads/:id/sandbox — live sandbox state of the thread's owned workspace. */
+const getSandbox = async (raw: unknown) => {
+    const ctx = asContext(raw);
+    const database = ctx.db;
+    if (!database) return fail(503, 'unavailable');
+    const userId = actorUserId(ctx.actor);
+    if (!userId) return fail(401, 'unauthenticated');
+    const threadId = safeId(ctx.params?.id);
+    if (!threadId) return fail(400, 'invalid_request');
+    const secrets = ctx.secrets;
+    if (!secrets) return fail(503, 'unavailable');
+
+    try {
+        const thread = await findThread(database, threadId, userId);
+        if (!thread) return fail(404, 'not_found');
+        const cfg = await loadBackend(secrets);
+        if (!cfg.sidecar) return fail(503, 'ai_not_configured');
+        const timer = timeoutController(SANDBOX_TIMEOUT_MS, ctx.signal);
+        try {
+            const response = await sidecarRequest(cfg.sidecar, 'GET', sandboxApiPath(threadId, '', userId), undefined, { accept: 'application/json' }, timer.signal);
+            if (response.status === 404) {
+                await response.body?.cancel().catch(() => undefined);
+                return ok(sandboxView({ status: 'off' }));
+            }
+            if (!response.ok) {
+                await response.body?.cancel().catch(() => undefined);
+                return fail(503, upstreamError(response.status));
+            }
+            const body: unknown = await response.json().catch(() => null);
+            return ok(sandboxView(body));
+        } catch {
+            return fail(503, 'ai_upstream_error');
+        } finally {
+            timer.clear();
+        }
+    } catch (error) {
+        if (isTxBlocked(error)) throw error;
+        return fail(503, 'unavailable');
+    }
+};
+
+/** PUT threads/:id/sandbox — explicit per-thread opt-in flag (`sandbox_enabled`). */
+const putSandbox = async (raw: unknown) => {
+    const ctx = asContext(raw);
+    const database = ctx.db;
+    if (!database) return fail(503, 'unavailable');
+    const userId = actorUserId(ctx.actor);
+    if (!userId) return fail(401, 'unauthenticated');
+    const threadId = safeId(ctx.params?.id);
+    if (!threadId) return fail(400, 'invalid_request');
+    const parsed = sandboxToggleSchema.safeParse(ctx.body ?? {});
+    if (!parsed.success) return fail(400, 'invalid_request');
+    const enabled = parsed.data.enabled ?? parsed.data.sandbox_enabled ?? parsed.data.sandboxEnabled;
+    if (typeof enabled !== 'boolean') return fail(400, 'invalid_request');
+
+    try {
+        const updated = await database.query(
+            'UPDATE ai_threads SET sandbox_enabled = $3::boolean WHERE id = $1 AND user_id = $2 RETURNING id',
+            [threadId, userId, enabled],
+        );
+        if (!updated[0]) return fail(404, 'not_found');
+        const thread = await findThread(database, threadId, userId);
+        return thread ? ok({ thread, item: thread, sandbox_enabled: enabled }) : fail(404, 'not_found');
+    } catch (error) {
+        if (isTxBlocked(error)) throw error;
+        return fail(503, 'unavailable');
+    }
+};
+
+/** DELETE threads/:id/sandbox — signed wipe/reset of the thread's workspace container + volume. */
+const deleteSandbox = async (raw: unknown) => {
+    const ctx = asContext(raw);
+    const database = ctx.db;
+    if (!database) return fail(503, 'unavailable');
+    const userId = actorUserId(ctx.actor);
+    if (!userId) return fail(401, 'unauthenticated');
+    const threadId = safeId(ctx.params?.id);
+    if (!threadId) return fail(400, 'invalid_request');
+    const secrets = ctx.secrets;
+    if (!secrets) return fail(503, 'unavailable');
+
+    try {
+        const thread = await findThread(database, threadId, userId);
+        if (!thread) return fail(404, 'not_found');
+        const cfg = await loadBackend(secrets);
+        if (!cfg.sidecar) return fail(503, 'ai_not_configured');
+        const timer = timeoutController(SANDBOX_TIMEOUT_MS, ctx.signal);
+        try {
+            const response = await sidecarRequest(cfg.sidecar, 'DELETE', sandboxApiPath(threadId, '', userId), undefined, { accept: 'application/json' }, timer.signal);
+            if (response.status === 404) {
+                await response.body?.cancel().catch(() => undefined);
+                return ok({ reset: true, ...sandboxView({ status: 'off' }) });
+            }
+            if (!response.ok) {
+                await response.body?.cancel().catch(() => undefined);
+                return fail(503, upstreamError(response.status));
+            }
+            const body: unknown = await response.json().catch(() => null);
+            return ok({ reset: true, ...sandboxView(body) });
+        } catch {
+            return fail(503, 'ai_upstream_error');
+        } finally {
+            timer.clear();
+        }
+    } catch (error) {
+        if (isTxBlocked(error)) throw error;
+        return fail(503, 'unavailable');
+    }
+};
+
+/** GET threads/:id/sandbox/files — signed proxy of the workspace file listing. */
+const listSandboxFiles = async (raw: unknown) => {
+    const ctx = asContext(raw);
+    const database = ctx.db;
+    if (!database) return fail(503, 'unavailable');
+    const userId = actorUserId(ctx.actor);
+    if (!userId) return fail(401, 'unauthenticated');
+    const threadId = safeId(ctx.params?.id);
+    if (!threadId) return fail(400, 'invalid_request');
+    const secrets = ctx.secrets;
+    if (!secrets) return fail(503, 'unavailable');
+
+    try {
+        const thread = await findThread(database, threadId, userId);
+        if (!thread) return fail(404, 'not_found');
+        const cfg = await loadBackend(secrets);
+        if (!cfg.sidecar) return fail(503, 'ai_not_configured');
+        const timer = timeoutController(SANDBOX_TIMEOUT_MS, ctx.signal);
+        try {
+            const response = await sidecarRequest(cfg.sidecar, 'GET', sandboxApiPath(threadId, '/files', userId), undefined, { accept: 'application/json' }, timer.signal);
+            if (response.status === 404) {
+                await response.body?.cancel().catch(() => undefined);
+                return fail(404, 'not_found');
+            }
+            if (!response.ok) {
+                await response.body?.cancel().catch(() => undefined);
+                return fail(503, upstreamError(response.status));
+            }
+            const body: unknown = await response.json().catch(() => null);
+            return ok(sandboxFilesView(body));
+        } catch {
+            return fail(503, 'ai_upstream_error');
+        } finally {
+            timer.clear();
+        }
+    } catch (error) {
+        if (isTxBlocked(error)) throw error;
+        return fail(503, 'unavailable');
+    }
+};
+
+/** POST threads/:id/sandbox/uploads — base64 JSON body -> raw binary signed PUT into /workspace/uploads/<name>. */
+const uploadSandboxFile = async (raw: unknown) => {
+    const ctx = asContext(raw);
+    const database = ctx.db;
+    if (!database) return fail(503, 'unavailable');
+    const userId = actorUserId(ctx.actor);
+    if (!userId) return fail(401, 'unauthenticated');
+    const threadId = safeId(ctx.params?.id);
+    if (!threadId) return fail(400, 'invalid_request');
+    const secrets = ctx.secrets;
+    if (!secrets) return fail(503, 'unavailable');
+    const parsed = sandboxUploadSchema.safeParse(ctx.body ?? {});
+    if (!parsed.success) return fail(400, 'invalid_request');
+
+    const rawName = parsed.data.name ?? parsed.data.filename ?? parsed.data.fileName ?? (typeof ctx.query?.name === 'string' ? ctx.query.name : undefined);
+    const name = safeUploadFilename(rawName);
+    if (!name) return fail(400, 'invalid_request');
+    const encoded = parsed.data.data ?? parsed.data.dataBase64 ?? parsed.data.contentBase64 ?? parsed.data.content ?? parsed.data.base64;
+    if (typeof encoded !== 'string') return fail(400, 'invalid_request');
+    const base64 = encoded.startsWith('data:') && encoded.includes(',') ? encoded.slice(encoded.indexOf(',') + 1) : encoded;
+    if (base64.length > MAX_SANDBOX_BASE64_CHARS) return fail(413, 'payload_too_large');
+    if (base64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(base64)) return fail(400, 'invalid_request');
+    let bytes: Uint8Array;
+    try {
+        bytes = Uint8Array.from(atob(base64), char => char.charCodeAt(0));
+    } catch {
+        return fail(400, 'invalid_request');
+    }
+    if (bytes.length > MAX_SANDBOX_UPLOAD_BYTES) return fail(413, 'payload_too_large');
+
+    try {
+        const thread = await findThread(database, threadId, userId);
+        if (!thread) return fail(404, 'not_found');
+        const cfg = await loadBackend(secrets);
+        if (!cfg.sidecar) return fail(503, 'ai_not_configured');
+        const timer = timeoutController(SANDBOX_UPLOAD_TIMEOUT_MS, ctx.signal);
+        try {
+            const response = await sidecarBinaryRequest(
+                cfg.sidecar, 'PUT', sandboxApiPath(threadId, `/uploads/${encodeURIComponent(name)}`, userId), bytes,
+                { accept: 'application/json' }, timer.signal,
+            );
+            if (!response.ok) {
+                const status = response.status;
+                await response.body?.cancel().catch(() => undefined);
+                if (status === 413) return fail(413, 'payload_too_large');
+                if (status === 404) return fail(404, 'not_found');
+                return fail(503, upstreamError(status));
+            }
+            const body: unknown = await response.json().catch(() => null);
+            const data = isRecord(body) ? body : {};
+            const path = typeof data.path === 'string' && data.path.length > 0 ? data.path.slice(0, 1024) : `uploads/${name}`;
+            const size = sandboxNumber(data.size) ?? bytes.length;
+            return ok({ uploaded: true, name, path, size });
+        } catch {
+            return fail(503, 'ai_upstream_error');
+        } finally {
+            timer.clear();
+        }
+    } catch (error) {
+        if (isTxBlocked(error)) throw error;
+        return fail(503, 'unavailable');
+    }
+};
+
+/** GET threads/:id/sandbox/download?path=<relpath> — signed binary proxy with attachment + nosniff. */
+const downloadSandboxFile = async (raw: unknown) => {
+    const ctx = asContext(raw);
+    const database = ctx.db;
+    if (!database) return fail(503, 'unavailable');
+    const userId = actorUserId(ctx.actor);
+    if (!userId) return fail(401, 'unauthenticated');
+    const threadId = safeId(ctx.params?.id);
+    if (!threadId) return fail(400, 'invalid_request');
+    const secrets = ctx.secrets;
+    if (!secrets) return fail(503, 'unavailable');
+    const relPath = safeRelativeSandboxPath(ctx.query?.path);
+    if (!relPath) return fail(400, 'invalid_request');
+
+    try {
+        const thread = await findThread(database, threadId, userId);
+        if (!thread) return fail(404, 'not_found');
+        const cfg = await loadBackend(secrets);
+        if (!cfg.sidecar) return fail(503, 'ai_not_configured');
+        const timer = timeoutController(SANDBOX_TIMEOUT_MS, ctx.signal);
+        try {
+            const encodedPath = relPath.split('/').map(segment => encodeURIComponent(segment)).join('/');
+            const response = await sidecarRequest(
+                cfg.sidecar, 'GET', sandboxApiPath(threadId, `/files/${encodedPath}`, userId), undefined,
+                { accept: '*/*' }, timer.signal,
+            );
+            if (!response.ok) {
+                const status = response.status;
+                await response.body?.cancel().catch(() => undefined);
+                if (status === 404) return fail(404, 'not_found');
+                return fail(503, upstreamError(status));
+            }
+            const declared = Number(response.headers.get('content-length'));
+            if (Number.isFinite(declared) && declared > MAX_SANDBOX_UPLOAD_BYTES) {
+                await response.body?.cancel().catch(() => undefined);
+                return fail(413, 'payload_too_large');
+            }
+            const bytes = new Uint8Array(await response.arrayBuffer());
+            if (bytes.length > MAX_SANDBOX_UPLOAD_BYTES) return fail(413, 'payload_too_large');
+            const contentType = response.headers.get('content-type') || 'application/octet-stream';
+            const baseName = relPath.split('/').pop() || 'download';
+            const safeName = baseName.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120) || 'download';
+            return new Response(bytes, {
+                status: 200,
+                headers: {
+                    'content-type': contentType,
+                    'content-disposition': `attachment; filename="${safeName}"`,
+                    'x-content-type-options': 'nosniff',
+                },
+            });
+        } catch {
+            return fail(503, 'ai_upstream_error');
+        } finally {
+            timer.clear();
+        }
+    } catch (error) {
+        if (isTxBlocked(error)) throw error;
+        return fail(503, 'unavailable');
+    }
+};
+
+/* -------------------------------------------------------------------------- */
 /* AI context provider                                                        */
 /* -------------------------------------------------------------------------- */
 
@@ -3763,6 +4286,12 @@ export const routes = [
     { id: 'get-agent-asset', handler: getAgentAsset },
     { id: 'put-agent-asset', handler: putAgentAsset },
     { id: 'delete-agent-asset', handler: deleteAgentAsset },
+    { id: 'get-sandbox', handler: getSandbox },
+    { id: 'put-sandbox', handler: putSandbox },
+    { id: 'delete-sandbox', handler: deleteSandbox },
+    { id: 'list-sandbox-files', handler: listSandboxFiles },
+    { id: 'upload-sandbox-file', handler: uploadSandboxFile },
+    { id: 'download-sandbox-file', handler: downloadSandboxFile },
 ];
 
 export const aiContextProviders = [aiThreadsContextProvider];
