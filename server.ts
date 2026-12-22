@@ -400,6 +400,7 @@ const createThreadSchema = z.object({
     title: z.string().trim().max(MAX_TITLE).optional(),
     model: z.string().trim().max(128).refine(value => MODEL_ID.test(value), 'Unknown model id.').optional(),
     agentId: z.string().regex(AGENT_SLUG).optional(),
+    groupId: z.string().trim().min(1).max(64).nullable().optional(),
 }).strict();
 
 const MAX_GROUP_NAME = 60;
@@ -966,6 +967,73 @@ const contextAsSystemMessage = (items: readonly ContextItem[]): string | null =>
             ...items.map(item => `- [${item.kind}] ${item.label}${item.detail ? ` — ${item.detail}` : ''}`),
         ].join('\n');
 
+/** Group-aware context is bounded so a large group can never crowd out the conversation itself. */
+const MAX_GROUP_SIBLINGS = 10;
+const MAX_GROUP_CONTEXT_CHARS = 2400;
+/** Single line, no control characters (they could forge prompt structure), whitespace collapsed. */
+const oneLine = (value: unknown, max: number): string =>
+    text(value, max * 4).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+const cleanGroupSnippet = (value: unknown): string => {
+    const clean = oneLine(value, 4000);
+    return clean.slice(-200);
+};
+
+/**
+ * A short "Thread group context" block for a conversation that lives in a custom group: the group name plus up to 10 of the
+ * most recently updated sibling threads (title, agent, updated timestamp, latest-message snippet). Owner-filtered on every
+ * query; returns `''` when the thread is ungrouped, the group is gone / not owned, or reading fails.
+ */
+const loadGroupContext = async (database: SqlExecutor, thread: Record<string, unknown>, userId: string): Promise<string> => {
+    const groupId = safeId(thread.group_id);
+    const threadId = safeId(thread.id);
+    if (!groupId || !threadId) return '';
+    try {
+        const group = await findGroup(database, groupId, userId);
+        if (!group) return '';
+        const rows = await database.query(
+            `SELECT t.id, t.title, t.agent_id, ${iso('t.updated_at')} AS updated_at,
+                    COALESCE(NULLIF(a.display_name, ''), t.agent_id) AS agent_name,
+                    (
+                        SELECT RIGHT(TRIM(m.content), 400)
+                          FROM ai_messages m
+                         WHERE m.thread_id = t.id AND TRIM(m.content) <> ''
+                         ORDER BY m.created_at DESC, (m.role = 'assistant') DESC, m.id DESC
+                         LIMIT 1
+                    ) AS snippet
+               FROM ai_threads t
+               LEFT JOIN ai_agents a ON a.id = t.agent_id
+              WHERE t.user_id = $1 AND t.group_id = $2 AND t.id <> $3
+              ORDER BY t.updated_at DESC, t.id DESC
+              LIMIT ${MAX_GROUP_SIBLINGS}`,
+            [userId, groupId, threadId],
+        );
+        const groupName = oneLine(group.name, 80).replace(/"/g, "'") || 'Group';
+        const header = [
+            'Thread group context:',
+            `Thread group: "${groupName}"`,
+            rows.length > 0
+                ? 'Sibling threads in this group (most recently updated first):'
+                : 'Sibling threads in this group: (none yet)',
+        ].join('\n');
+        const footer = 'This conversation belongs to the thread group above. You are aware of these sibling threads in the same group and may reference them when relevant.';
+        const bullets = rows.map(row => {
+            const title = oneLine(row.title, 160).replace(/"/g, "'") || 'New conversation';
+            const agentId = agentSlug(row.agent_id) ?? (oneLine(row.agent_id, 64) || 'assistant');
+            const agentName = oneLine(row.agent_name, 80) || agentId;
+            const updated = oneLine(row.updated_at, 40);
+            const snippet = cleanGroupSnippet(row.snippet);
+            return `- "${title}" — ${agentName} (${agentId}) — updated ${updated} — ${snippet ? `latest: "${snippet.replace(/"/g, "'")}"` : '(no messages yet)'}`;
+        });
+        let body = `${header}\n${bullets.join('\n')}`;
+        const room = MAX_GROUP_CONTEXT_CHARS - footer.length - 2;
+        if (body.length > room) body = `${body.slice(0, Math.max(0, room - 1))}…`;
+        return `${body}\n\n${footer}`;
+    } catch (error) {
+        if (isTxBlocked(error)) throw error;
+        return '';
+    }
+};
+
 /* -------------------------------------------------------------------------- */
 /* OpenRouter direct                                                          */
 /* -------------------------------------------------------------------------- */
@@ -1373,9 +1441,18 @@ const createThread = async (raw: unknown) => {
 
     try {
         const agentId = parsed.data.agentId ?? await defaultAgentId(database);
+        let groupId: string | null = null;
+        if (parsed.data.groupId !== undefined && parsed.data.groupId !== null) {
+            const requested = safeId(parsed.data.groupId);
+            if (!requested) return fail(400, 'invalid_request');
+            const owned = await findGroup(database, requested, userId);
+            if (!owned) return fail(404, 'not_found');
+            groupId = requested;
+        }
         const inserted = await database.query(
-            'INSERT INTO ai_threads (id, user_id, title, model, agent_id) VALUES (gen_random_uuid()::text, $1, $2, $3, $4) RETURNING id',
-            [userId, title, model, agentId],
+            `INSERT INTO ai_threads (id, user_id, title, model, agent_id, group_id)
+             VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5) RETURNING id`,
+            [userId, title, model, agentId, groupId],
         );
         const id = safeId(inserted[0]?.id);
         if (!id) return fail(503, 'unavailable');
@@ -2098,6 +2175,7 @@ const postMessage = async (raw: unknown) => {
         }
 
         const { items: contextItems, countsNote } = await gatherContext(ctx.host, contextFromBody(parsed.data));
+        const groupContext = await loadGroupContext(database, thread, userId);
 
         /* ---- sidecar-ai backend: an asynchronous durable run ---- */
         if (backend.mode === 'sidecar_ai' && backend.sidecar && reservationToken) {
@@ -2108,7 +2186,7 @@ const postMessage = async (raw: unknown) => {
             const isRoot = !thread.parent_thread_id;
             const roster = isRoot ? await loadCharacters(database) : [];
             const others = roster.filter(item => item.id !== agentId);
-            const instructions = `${roster.length >= 2 && others.length >= 1 ? `${agent.systemPrompt}\n${handoffInstructions(others)}` : agent.systemPrompt}${contextInstructionNote(contextItems, countsNote)}`;
+            const instructions = `${roster.length >= 2 && others.length >= 1 ? `${agent.systemPrompt}\n${handoffInstructions(others)}` : agent.systemPrompt}${contextInstructionNote(contextItems, countsNote)}${groupContext ? `\n\n${groupContext}` : ''}`;
             const payload = {
                 agent: { id: agentId, displayName: agent.name, instructions },
                 messages: capHistory(history),
@@ -2155,7 +2233,7 @@ const postMessage = async (raw: unknown) => {
         if (!apiKey) return { status: 503, body: { error: 'ai_not_configured', message: NOT_CONFIGURED_MESSAGE, userMessage } };
 
         const messages: Array<{ role: ChatRole; content: string }> = [
-            { role: 'system', content: `${agent.systemPrompt}\n\n${SYSTEM_PROMPT}` },
+            { role: 'system', content: `${agent.systemPrompt}\n\n${SYSTEM_PROMPT}${groupContext ? `\n\n${groupContext}` : ''}` },
         ];
         const contextMessage = contextAsSystemMessage(contextItems);
         if (contextMessage) messages.push({ role: 'system', content: contextMessage });

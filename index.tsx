@@ -682,6 +682,8 @@ type SendOptions = {
     agentId: AgentId;
     includeContext?: { tickets?: boolean; kb?: boolean; contacts?: boolean };
     pageContext?: { surface: string; recordId?: string } | null;
+    /** When creating a new thread, place it in this custom group. */
+    groupId?: string | null;
 };
 
 /**
@@ -936,7 +938,13 @@ const useConversation = (base: string, onChanged?: () => void, nameOf?: (id: Age
 
         let current = threadRef.current;
         if (!current) {
-            const created = await api(`${base}/threads`, { method: 'POST', body: { agentId: options.agentId } });
+            const created = await api(`${base}/threads`, {
+                method: 'POST',
+                body: {
+                    agentId: options.agentId,
+                    ...(options.groupId !== undefined ? { groupId: options.groupId } : {}),
+                },
+            });
             if (token.current !== mine) return;
             current = created.ok && isRecord(created.body) ? parseThread(created.body.item) : null;
             if (!current) {
@@ -3151,6 +3159,7 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
     const [menu, setMenu] = useState<ContextMenuState | null>(null);
     const [menuNewGroup, setMenuNewGroup] = useState(false);
     const [menuNewGroupName, setMenuNewGroupName] = useState('');
+    const [pendingGroupId, setPendingGroupId] = useState<string | null>(null);
     const groupRenameDoneRef = useRef(false);
     const threadRenameDoneRef = useRef(false);
     const [drawerOpen, setDrawerOpen] = useState(false);
@@ -3307,11 +3316,13 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
         setDraft('');
         setConfirmDelete(null);
         setDrawerOpen(false);
+        setPendingGroupId(null);
     };
 
     const pickThread = (item: Thread) => {
         setConfirmDelete(null);
         setNotice(null);
+        setPendingGroupId(null);
         setChosenId(item.agent_id);
         if (roster.some(entry => entry.id === item.agent_id)) store.set(AGENT_KEY, item.agent_id);
         setDrawerOpen(false);
@@ -3328,6 +3339,7 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
         setConfirmDelete(null);
         setNotice(null);
         setDrawerOpen(false);
+        setPendingGroupId(null);
         void (async () => {
             const known = threads.find(item => item.id === id);
             if (known) setChosenId(known.agent_id);
@@ -3570,6 +3582,7 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
         }
         setThreads(prev => prev.map(entry => (entry.group_id === group.id ? { ...entry, group_id: null } : entry)));
         if (thread?.group_id === group.id) applyThread({ ...thread, group_id: null });
+        if (pendingGroupId === group.id) setPendingGroupId(null);
     };
 
     const copyThreadLink = async (item: Thread) => {
@@ -3597,11 +3610,29 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
 
     const toggleCustomGroup = (id: string) => setCollapsedCustomGroups(prev => ({ ...prev, [id]: !prev[id] }));
 
+    const newChatInGroup = (group: ThreadGroup) => {
+        closeMenu();
+        reset();
+        setDraft('');
+        setConfirmDelete(null);
+        setNotice(null);
+        setDrawerOpen(false);
+        setCollapsedCustomGroups(prev => (prev[group.id] ? { ...prev, [group.id]: false } : prev));
+        setPendingGroupId(group.id);
+    };
+
+    const pendingGroup = pendingGroupId ? groups.find(group => group.id === pendingGroupId) ?? null : null;
+
     const send = (text: string) => {
         if (!text.trim() || busy) return;
         setDraft('');
         setNotice(null);
-        void conversation.send(text, { agentId, includeContext: flags });
+        const groupId = thread ? null : pendingGroupId;
+        if (pendingGroupId) {
+            setCollapsedCustomGroups(prev => (prev[pendingGroupId] ? { ...prev, [pendingGroupId]: false } : prev));
+            setPendingGroupId(null);
+        }
+        void conversation.send(text, { agentId, includeContext: flags, ...(groupId ? { groupId } : {}) });
     };
 
     const toggleGroup = (label: string) => setCollapsedGroups(prev => ({ ...prev, [label]: !prev[label] }));
@@ -4091,6 +4122,11 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
             if (!group) return null;
             return (
                 <FloatingMenu x={menu.x} y={menu.y} label={`Group actions for ${group.name}`} resetKey={`group:${group.id}`}>
+                    <button type="button" role="menuitem" className="sai-menu-item" style={menuItemStyle} onClick={() => newChatInGroup(group)}>
+                        <span style={{ width: 16, display: 'inline-flex', justifyContent: 'center', flexShrink: 0 }}><Icon path={ICON.plus} size={14} /></span>
+                        New chat in group
+                    </button>
+                    <div style={menuDividerStyle} />
                     <button type="button" role="menuitem" className="sai-menu-item" style={menuItemStyle} onClick={() => startGroupRename(group)}>
                         <span style={{ width: 16, display: 'inline-flex', justifyContent: 'center', flexShrink: 0 }}><Icon path={ICON.edit} size={14} /></span>
                         Rename group
@@ -4331,6 +4367,33 @@ export const AiWorkspace = ({ apiBase }: PageProps) => {
 
                 <div className="sai-composer-dock" style={{ padding: narrow ? '0 14px max(12px, env(safe-area-inset-bottom))' : '0 24px 20px' }}>
                     <div style={{ width: '100%', maxWidth: 760, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
+                        {pendingGroup && !thread ? (
+                            <div style={{ display: 'flex', justifyContent: 'flex-start', minWidth: 0 }}>
+                                <span
+                                    role="status"
+                                    style={{
+                                        display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%', minWidth: 0,
+                                        padding: '4px 6px 4px 9px', borderRadius: 999, border: `1px solid ${T.borderHi}`,
+                                        background: T.panel, color: T.muted, fontSize: 12, lineHeight: '16px',
+                                    }}
+                                >
+                                    <span aria-hidden="true" style={{ display: 'inline-flex', flexShrink: 0, color: T.dim }}><Icon path={ICON.folder} size={13} /></span>
+                                    <span style={{ minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                        In <strong style={{ color: T.text, fontWeight: 600 }}>{pendingGroup.name}</strong>
+                                    </span>
+                                    <button
+                                        type="button"
+                                        onClick={() => setPendingGroupId(null)}
+                                        aria-label={`Remove from ${pendingGroup.name}`}
+                                        title="Not in a group"
+                                        className="sai-icon-btn"
+                                        style={{ width: 20, height: 20, flexShrink: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, background: 'transparent', border: 0, borderRadius: 999, color: T.muted, cursor: 'pointer' }}
+                                    >
+                                        <Icon path={ICON.close} size={12} />
+                                    </button>
+                                </span>
+                            </div>
+                        ) : null}
                         {conversation.error ? <ErrorBanner code={conversation.error} onClose={() => conversation.setError(null)} /> : null}
                         <Composer
                             value={draft}
